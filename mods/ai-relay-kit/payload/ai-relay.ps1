@@ -518,6 +518,8 @@ function Space-Exists([string]$id) {
   return [bool](@($ls.spaces) | Where-Object { $_.id -eq $id })
 }
 function Count-Lines([string]$p) { if (Test-Path $p) { return @(Get-Content $p).Count } else { return 0 } }
+# The agents a stage may name (the keys of $script:agents, which is built later, once the programs are found).
+$script:agentNames = @('claude', 'codex', 'antigravity', 'opencode')
 function Parse-Stages([string]$spec) {
   $list = @()
   if ($spec.Trim() -eq 'none') { return ,$list }   # same as "" (an empty argument can't survive Herdr's shell hop)
@@ -526,16 +528,44 @@ function Parse-Stages([string]$spec) {
     $kv = $part.Trim() -split '=', 2
     $ag = if ($kv.Count -eq 2) { $kv[1].Trim().ToLower() } else { '' }
     if ($ag -eq 'here') {
-      if (-not $HereTerminal -or -not $script:agents.ContainsKey($HereAgent) -or $HereAgent -eq 'opencode') {
+      if (-not $HereTerminal -or $script:agentNames -notcontains $HereAgent -or $HereAgent -eq 'opencode') {
         throw "Stage '$part' says 'here', so pass -HereTerminal <the agent's HC_TERMINAL_ID> and -HereAgent claude|codex|antigravity (opencode can't be 'here')."
       }
     }
-    elseif ($kv.Count -ne 2 -or -not $script:agents.ContainsKey($ag)) {
-      throw "Bad stage '$part'. Use role=agent with agent = claude, codex, antigravity or here."
+    elseif ($kv.Count -ne 2 -or $script:agentNames -notcontains $ag) {
+      throw "Bad stage '$part'. Use role=agent with agent = claude, codex, antigravity, opencode or here."
     }
     $list += [pscustomobject]@{ Role = $kv[0].Trim().ToLower(); Agent = $kv[1].Trim().ToLower() }
   }
   return ,$list
+}
+
+# The run's stage, loop, effort and model options, parsed and checked. An agent-started relay runs this before it
+# relaunches into its own Herdr tab too, so a bad value stops the start where it was typed: on 3 Dec PowerShell 5.1
+# split a -Goal at its double quotes, the tail landed in -Stages, the agent was told "Started", and only the new tab
+# showed the error. -Quiet leaves out the note about 'here' stages (the relaunched relay prints it).
+function Read-RunOptions([switch]$Quiet) {
+  $script:effortByRole = Parse-Effort $Effort
+  $script:modelByRole = Parse-Model $Model
+  $first = Parse-Stages $Stages
+  $loopStages = Parse-Stages $Loop
+  # Check every model name against its stage's agent now, not hours later when that stage starts. With -MaxRounds 0
+  # the fix loop never runs, so its (default) agents are not checked: '-Stages tester=claude -Model tester=sonnet
+  # -MaxRounds 0' failed on 3 Dec because the default loop's tester is opencode.
+  foreach ($st in @($first) + $(if ($MaxRounds -gt 0) { @($loopStages) } else { @() })) {
+    if (-not $st) { continue }
+    if ($st.Agent -eq 'here') {
+      if (-not $Quiet -and ($script:modelByRole[$st.Role] -or ($script:effortByRole[$st.Role] -and $script:effortByRole[$st.Role] -ne 'default'))) {
+        Write-Host "  note: $($st.Role) runs in your own $HereAgent session ($HereTerminal), so its model/effort stay as that session has them." -ForegroundColor DarkGray
+      }
+      continue
+    }
+    [void](Model-Args $st.Agent $script:modelByRole[$st.Role])
+  }
+  if ($MaxRounds -gt 0 -and -not ($loopStages | Where-Object { $_.Role -eq $script:judgeRole })) {
+    throw "-Loop must include the $($script:judgeRole) stage (team '$Team''s judge), so the relay knows when the work is approved."
+  }
+  return @{ first = $first; loop = $loopStages }
 }
 
 # ---------- never run as an AI agent's child process ----------
@@ -638,6 +668,8 @@ if (-not $InHerdrTab -and -not $Explain -and -not $Cleanup) {
     if (-not $Folder -or -not $Goal) {
       throw "The relay was started by $agent without -Folder and -Goal. Pass both (it can't ask questions from inside an agent)."
     }
+    # A bad -Stages, -Loop, -Effort or -Model stops here, before the new tab is opened (Read-RunOptions).
+    [void](Read-RunOptions -Quiet)
     $script:herdrApp = Find-Exe 'herdr-app' @("$env:LOCALAPPDATA\Programs\herdr-app")
     if (-not $script:herdrApp) { throw 'herdr-app.exe not found. Is the Herdr app installed?' }
     $Folder = (Resolve-Path $Folder).Path
@@ -892,26 +924,9 @@ if (($Overnight -or $script:daySkip) -and $script:skipPerms) {
   $script:agents['antigravity'] = $script:agents['antigravity'] + @('--dangerously-skip-permissions')
   $script:agents['opencode']    = $script:agents['opencode'] + @('--auto')
 }
-$script:effortByRole = Parse-Effort $Effort
-$script:modelByRole = Parse-Model $Model
-$first = Parse-Stages $Stages
-$loopStages = Parse-Stages $Loop
-# Check every model name against its stage's agent now, not hours later when that stage starts. With -MaxRounds 0
-# the fix loop never runs, so its (default) agents are not checked: '-Stages tester=claude -Model tester=sonnet
-# -MaxRounds 0' failed on 3 Dec because the default loop's tester is opencode.
-foreach ($st in @($first) + $(if ($MaxRounds -gt 0) { @($loopStages) } else { @() })) {
-  if (-not $st) { continue }
-  if ($st.Agent -eq 'here') {
-    if ($script:modelByRole[$st.Role] -or ($script:effortByRole[$st.Role] -and $script:effortByRole[$st.Role] -ne 'default')) {
-      Write-Host "  note: $($st.Role) runs in your own $HereAgent session ($HereTerminal), so its model/effort stay as that session has them." -ForegroundColor DarkGray
-    }
-    continue
-  }
-  [void](Model-Args $st.Agent $script:modelByRole[$st.Role])
-}
-if ($MaxRounds -gt 0 -and -not ($loopStages | Where-Object { $_.Role -eq $script:judgeRole })) {
-  throw "-Loop must include the $($script:judgeRole) stage (team '$Team''s judge), so the relay knows when the work is approved."
-}
+$ro = Read-RunOptions
+$first = $ro.first
+$loopStages = $ro.loop
 
 # ---------- project folder + Herdr space ----------
 if (-not (Test-Path $Folder)) { New-Item -ItemType Directory -Path $Folder -Force | Out-Null }

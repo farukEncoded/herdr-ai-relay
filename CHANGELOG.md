@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2 (2026-12-03)
+
+- **Fix:** a relay started by an agent with a bad `-Stages`, `-Loop`, `-Effort` or `-Model` now stops at once with
+  the error. Before, the agent was told the relay had started, and only the relay's new tab showed the error.
+- **Tests:** `relay-modelcheck` (the start-up option checks) now ships with the kit.
+- **Setup**: the kit version is 0.5.2.
+
 ## 0.5.1 (2026-12-03)
 
 - **Panel stage rows:** a remote relay's tooltip shows the machine-prefixed terminal ID; on a narrow panel the
