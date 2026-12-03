@@ -44,6 +44,99 @@ function Sel-AgentOfModel([string]$m, $names) {
   return ''
 }
 
+# ---------- role kinds (D-040, T-001) ----------
+# A team role's behaviour is keyed on its kind (plan, build, check, judge) and capabilities, never on its name.
+# These pure helpers are shared by ai-relay.ps1 and the tools. Keep this file ASCII, PowerShell 5.1 compatible.
+
+# The kind a role has when its team entry names none: an explicit kind wins, then the judge flag, then the once flag,
+# then the legacy coding names. '' when it can't be told (the caller then errors, or the last role becomes the judge).
+function Infer-RoleKind([string]$role, $r) {
+  $role = ([string]$role).Trim().ToLower()
+  if ($r) {
+    if ($r.PSObject.Properties['kind'] -and ([string]$r.kind).Trim()) { return ([string]$r.kind).Trim().ToLower() }
+    if ([bool]$r.judge) { return 'judge' }
+    if ([bool]$r.once) { return 'plan' }
+  }
+  switch ($role) {
+    'planner'  { return 'plan' }
+    'executor' { return 'build' }
+    'tester'   { return 'check' }
+    'reviewer' { return 'judge' }
+  }
+  return ''
+}
+
+# The legacy coding name that stands for a kind (used as the middle lookup key and in config section names).
+function Legacy-KindKey([string]$kind) {
+  switch (([string]$kind).Trim().ToLower()) {
+    'plan'  { return 'planner' }
+    'build' { return 'executor' }
+    'check' { return 'tester' }
+    'judge' { return 'reviewer' }
+  }
+  return ''
+}
+
+# The config keys a role is looked up by, most specific first: its own name, its kind's legacy key (when different),
+# then '*'. The refiner has no kind alias: it looks only under 'refiner' and '*'.
+function Role-Keys([string]$role, [string]$kind) {
+  $role = ([string]$role).Trim().ToLower()
+  if ($role -eq 'refiner') { return @('refiner', '*') }
+  $keys = @($role)
+  $lk = Legacy-KindKey $kind
+  if ($lk -and $lk -ne $role) { $keys += $lk }
+  $keys += '*'
+  return $keys
+}
+
+# The value of the first key present in $obj (a PSCustomObject or a hashtable), else $default.
+function Pick-ByRole($obj, [string]$role, [string]$kind, $default) {
+  if (-not $obj) { return $default }
+  foreach ($k in @(Role-Keys $role $kind)) {
+    if ($obj -is [System.Collections.IDictionary]) { if ($obj.Contains($k)) { return $obj[$k] } }
+    elseif ($obj.PSObject.Properties[$k]) { return $obj.PSObject.Properties[$k].Value }
+  }
+  return $default
+}
+
+# Is any of the role's lookup keys in $list? (Gates a cap by an existing config list.)
+function Role-InList([string]$role, [string]$kind, $list) {
+  foreach ($k in @(Role-Keys $role $kind)) { if (@($list) -contains $k) { return $true } }
+  return $false
+}
+
+# The built-in capability table, merged per cell under relay-defaults.json "roleKinds". Kind -> caps.
+function Get-RoleKindsDefault {
+  return @{
+    plan  = @{ legacyKey = 'planner';  planGuide = $true; queuePlanner = $true; freeModels = $true }
+    build = @{ legacyKey = 'executor'; effortFloor = 'high'; skipWhenDone = $true; refinerBefore = $true
+               commitNudge = $true; explore = $true; freeModels = $true }
+    check = @{ legacyKey = 'tester';   lowerEffort = @{ floor = 'low' }; passFail = $true; escalateOnMiss = $true
+               freeModels = $true; basicModels = $true; trials = $true; stepDown = $true; explore = $true }
+    judge = @{ legacyKey = 'reviewer'; lowerEffort = @{ floor = 'medium'; fixRoundsOnly = $true }; stepDown = $true
+               freeModels = $true }
+  }
+}
+
+# Merge relay-defaults.json "roleKinds" ($over, a PSCustomObject) over the built-in table, cell by cell.
+function Merge-RoleKinds($over) {
+  $def = Get-RoleKindsDefault
+  $m = [ordered]@{}
+  foreach ($k in @('plan', 'build', 'check', 'judge')) { $h = @{}; foreach ($p in $def[$k].GetEnumerator()) { $h[$p.Key] = $p.Value }; $m[$k] = $h }
+  if ($over) {
+    foreach ($kp in $over.PSObject.Properties) {
+      $kind = $kp.Name.ToLower()
+      if ($kind.StartsWith('_')) { continue }
+      if (-not $m.Contains($kind)) { $m[$kind] = @{} }
+      foreach ($cp in @($kp.Value.PSObject.Properties)) {
+        if ($cp.Name.StartsWith('_')) { continue }
+        $m[$kind][$cp.Name] = $cp.Value
+      }
+    }
+  }
+  return $m
+}
+
 # One spec -> @{ agent; model; effort; raw }. Empty fields mean "no opinion". Throws on a bad spec.
 function Parse-Spec([string]$text, $names = $script:modelNames) {
   $raw = ([string]$text).Trim()
@@ -108,7 +201,8 @@ function Read-Labels([string]$text) {
 
 # The role set a task's labels give (D-035): the kind's chains (as the tuner reordered them), then the risk and size
 # rules. $null when the task has no known kind. Returns a pscustomobject like a profile (role -> chain text).
-function Kind-Profile($labels, $sel, $tuning) {
+function Kind-Profile($labels, $sel, $tuning, [string[]]$buildKeys = @()) {
+  if (-not $buildKeys -or -not $buildKeys.Count) { $buildKeys = @('executor') }
   if (-not $labels -or -not $labels.kind -or -not $sel -or -not $sel.kinds -or -not $sel.kinds.PSObject.Properties[$labels.kind]) { return $null }
   $m = [ordered]@{}
   foreach ($p in $sel.kinds.($labels.kind).PSObject.Properties) { if ($p.Name -notin @('use', '_help')) { $m[$p.Name] = [string]$p.Value } }
@@ -120,8 +214,10 @@ function Kind-Profile($labels, $sel, $tuning) {
   }
   if ($labels.size -and $sel.size -and $sel.size.PSObject.Properties[$labels.size]) {
     $sz = $sel.size.($labels.size)
-    if ($sz.executorEffort -and $m.Contains('executor')) {
-      $m['executor'] = (([string]$m['executor']) -split '\|' | ForEach-Object { (($_ -split '~') | ForEach-Object { ($_ -replace '@[a-z]+$', '') + "@$($sz.executorEffort)" }) -join '~' }) -join '|'
+    if ($sz.executorEffort) {
+      foreach ($bk in $buildKeys) { if ($m.Contains($bk)) {
+        $m[$bk] = (([string]$m[$bk]) -split '\|' | ForEach-Object { (($_ -split '~') | ForEach-Object { ($_ -replace '@[a-z]+$', '') + "@$($sz.executorEffort)" }) -join '~' }) -join '|'
+      } }
     }
   }
   if ($sel.refiner -and $sel.refiner.use -and -not $m.Contains('refiner')) { $m['refiner'] = [string]$sel.refiner.use }
@@ -211,12 +307,15 @@ function Sel-ModelFits([string]$agent, [string]$model) {
 # The merge. $layers: ordered list of @{ source; roles = role -> chain } (most specific first).
 # $base: @{ agent; effort } of the team role. $agentModels: relay-defaults selection.agentModels (agent -> role -> model).
 # Returns @{ candidates = @(@{ agent; model; effort; agentFrom; modelFrom; effortFrom; explicitModel }); notes }.
-function Resolve-Role([string]$role, $layers, $base, $agentModels) {
+function Resolve-Role([string]$role, $layers, $base, $agentModels, [string[]]$keys = @()) {
+  if (-not $keys -or -not $keys.Count) { $keys = @($role) }
   $notes = @()
   $explicit = @('stage', 'task', 'run')
+  # Within a layer the exact name beats the legacy kind key, which beats '*': take the first key present.
+  $rolesOf = { param($h) foreach ($key in $keys) { if ($h.Contains($key)) { return $h[$key] } } return $null }
   $chain = $null; $agentFrom = 'team'; $ai = $layers.Count
   for ($k = 0; $k -lt $layers.Count; $k++) {
-    $c = $layers[$k].roles[$role]
+    $c = & $rolesOf $layers[$k].roles
     if ($c -and @($c | Where-Object { $_.agent }).Count) { $chain = @($c | Where-Object { $_.agent }); $agentFrom = $layers[$k].source; $ai = $k; break }
   }
   if (-not $chain) { $chain = @(@{ agent = [string]$base.agent; model = ''; effort = ''; raw = '' }) }
@@ -225,7 +324,7 @@ function Resolve-Role([string]$role, $layers, $base, $agentModels) {
   $find = {
     param([string]$field, [string]$agent, [int]$from, [int]$to)
     for ($k = $from; $k -lt $to; $k++) {
-      foreach ($s in @($layers[$k].roles[$role])) {
+      foreach ($s in @(& $rolesOf $layers[$k].roles)) {
         if (-not $s -or -not $s.$field) { continue }
         if ($s.agent -and $s.agent -ne $agent) { continue }
         if ($field -eq 'model' -and -not (Sel-ModelFits $agent $s.model)) { continue }
@@ -246,13 +345,15 @@ function Resolve-Role([string]$role, $layers, $base, $agentModels) {
       if ($hit) { $x.model = $hit.value; $x.modelFrom = $hit.source }
     }
     foreach ($L in $layers) {
-      foreach ($s in @($L.roles[$role])) {
+      foreach ($s in @(& $rolesOf $L.roles)) {
         if ($s -and $s.model -and (-not $s.agent -or $s.agent -eq $x.agent) -and -not (Sel-ModelFits $x.agent $s.model)) { $notes += "$($L.source) model $($s.model) doesn't fit $($x.agent): skipped" }
       }
     }
     if (-not $x.model -and $agentModels -and $agentModels.PSObject.Properties[$x.agent]) {
       $am = $agentModels.($x.agent)
-      $m = if ($am.PSObject.Properties[$role]) { [string]$am.$role } elseif ($am.PSObject.Properties['*']) { [string]$am.'*' } else { '' }
+      $m = ''
+      foreach ($key in $keys) { if ($am.PSObject.Properties[$key]) { $m = [string]$am.PSObject.Properties[$key].Value; break } }
+      if (-not $m -and $am.PSObject.Properties['*']) { $m = [string]$am.'*' }
       if ($m -and (Sel-ModelFits $x.agent $m)) { $x.model = $m; $x.modelFrom = 'auto' }
     }
     $hit = & $find 'effort' $x.agent 0 $ai
@@ -350,11 +451,11 @@ function Sel-Median($xs) {
 # Expected cost in USD of one OpenCode stage on this OpenRouter model: this model's own median for the role if we have
 # 2+ recorded stages, else typical tokens for the role (recorded medians, else defaults) times its input price
 # (cache-read price when OpenRouter lists one: coding agents resend their context every step, so most input is cached).
-function Estimate-ORCost([string]$model, [string]$role, $rows, $live, $defaultsTokens) {
+function Estimate-ORCost([string]$model, [string]$role, $rows, $live, $defaultsTokens, [string]$kind = '') {
   $own = @($rows | Where-Object { $_.agent -eq 'opencode' -and $_.model -eq $model -and $_.role -eq $role -and $null -ne $_.cost })
   if ($own.Count -ge 2) { return [math]::Round((Sel-Median ($own | ForEach-Object { $_.cost })), 4) }
   $tok = Sel-Median (@($rows | Where-Object { $_.role -eq $role -and $_.tokens } | Select-Object -Last 20 | ForEach-Object { $_.tokens }))
-  if ($tok -le 0) { $tok = if ($defaultsTokens -and $defaultsTokens.PSObject.Properties[$role]) { [double]$defaultsTokens.$role } else { 2000000 } }
+  if ($tok -le 0) { $d = Pick-ByRole $defaultsTokens $role $kind $null; $tok = if ($null -ne $d) { [double]$d } else { 2000000 } }   # role, then its kind's coding key (V6)
   if (-not $live -or -not $live.ContainsKey($model)) { return -1 }
   $m = $live[$model]
   $inP = [double]$m.inPrice

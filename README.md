@@ -94,10 +94,10 @@ take a while to list a new one:
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: github.com/farukEncoded/herdr-ai-relay
 ```
 
-The agent copies the six folders in [`mods/`](mods) into `~/.config/herdr-app/mods/` and merges
+The agent copies the seven folders in [`mods/`](mods) into `~/.config/herdr-app/mods/` and merges
 [`keys.json`](keys.json) into yours (it asks before replacing a key you already use).
 
-**By hand:** copy each folder in `mods/` to `%USERPROFILE%\.config\herdr-app\mods\`, then add the four keys from
+**By hand:** copy each folder in `mods/` to `%USERPROFILE%\.config\herdr-app\mods\`, then add the five keys from
 `keys.json` to the `"global"` section of your `keys.json`.
 
 Then open the **AI Relay** panel (it docks on the right; restart Herdr if it doesn't appear) and follow
@@ -129,6 +129,7 @@ Antigravity.
 | Ctrl+Alt+P | Focus the AI Relay panel (then 1/2/3 continue with an agent, R relay, H handoff, V review) |
 | Ctrl+Alt+H | Handoff viewer (HANDOFF, STATE, current task, DECISIONS) |
 | Ctrl+Alt+A | All AI commands |
+| Ctrl+Alt+T | Every terminal with its ID (the `hc` address): type to filter, Enter goes to it, *copy* copies the ID |
 
 ## How it works
 
@@ -251,7 +252,7 @@ overnight on a new branch. The agent already running keeps its own mode.
 ## Uninstall
 
 1. In the AI Relay panel, click ✦ (*Set up AI relay*) and then **Remove…** twice.
-2. Delete the six `ai-relay-kit*` folders from `~/.config/herdr-app/mods/` and the four keys from your `keys.json`.
+2. Delete the seven `ai-relay-kit*` folders from `~/.config/herdr-app/mods/` and the five keys from your `keys.json`.
 3. If you set one up yourself, remove the `OPENROUTER_API_KEY` user variable.
 
 Your projects' `.ai/` folders stay; they are plain Markdown.

@@ -37,6 +37,10 @@ const daysAgo = (d) => (now - new Date(d)) / 86400000;
 const defaults = readJson(defaultsPath, {});
 const S = Object.assign({ autoPromoteRoles: ["tester"], minMargin: 5, sourceMaxAgeDays: 180, trialEvery: 5,
   paidBenchCapUsd: 0.25, maxPaidBenchPerWeek: 2, maxOutPricePerM: 3, minContext: 128000 }, defaults.scout ?? {});
+// D-040: these keys are KIND keys with their legacy spelling (tester=check, executor=build, reviewer=judge,
+// planner=plan). They stay spelled this way on purpose, so usage/model-scout.json and the relay's role-keyed
+// lookup (name -> legacy kind key -> *) keep working unchanged. A team may name its roles anything; the relay
+// maps them to these kind keys.
 const ROLES = ["tester", "executor", "reviewer", "planner"];
 const ROLE_TASK = { tester: "software.testing_verification", executor: "software.implementation",
   reviewer: "software.code_review", planner: "software.architecture_requirements_planning" };

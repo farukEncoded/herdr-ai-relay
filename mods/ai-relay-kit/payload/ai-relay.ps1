@@ -31,7 +31,7 @@
 #           high, xhigh, max, or default (the agent's own setting). "recommended" =
 #           planner=high,executor=high,tester=medium,reviewer=high. "none" = every agent's own default.
 #           Roles not listed use the agent's default. e.g. -Effort "planner=xhigh,tester=low"
-#           The executor always runs at high or above (xhigh/max are kept), whatever is asked.
+#           Build roles always run at high or above (xhigh/max are kept), whatever is asked.
 #   -Model "default"        model per role (default = each agent's own). Names per agent:
 #           claude: fable, opus, sonnet, haiku   codex: sol, astra, terra, luna
 #           antigravity: flash, sonnet, opus, gpt-oss   (or a full model id). e.g. -Model "planner=fable,tester=astra"
@@ -168,18 +168,21 @@ function Test-SkipPermissions([string]$folder, $list, [bool]$always, [bool]$keep
   }
   return @{ skip = $false; why = '' }
 }
+# relay-select.ps1 defines the spec/chain parser and the role-kind helpers (Infer-RoleKind, Legacy-KindKey,
+# Role-Keys, Merge-RoleKinds). Load it here, before the teams section calls Get-Team.
+. (Join-Path $PSScriptRoot 'relay-select.ps1')
 # ---------- teams: which roles, in what order, each one's job ----------
 # A team is a list of roles. once = first pass only (like the planner). judge = says APPROVED or
 # CHANGES_REQUESTED; while it asks for changes, the non-once roles run again (fix rounds).
 # agent / effort = that role's defaults. "coding" is built in; relay-defaults.json "teams" adds or overrides.
 $script:builtinCoding = @(
-  [pscustomobject]@{ role = 'planner';  agent = 'claude';      effort = 'high';   once = $true;  judge = $false
+  [pscustomobject]@{ role = 'planner';  agent = 'claude';      effort = 'high';   once = $true;  judge = $false; kind = 'plan'
     job = 'Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code.' }
-  [pscustomobject]@{ role = 'executor'; agent = 'antigravity'; effort = 'high';   once = $false; judge = $false
+  [pscustomobject]@{ role = 'executor'; agent = 'antigravity'; effort = 'high';   once = $false; judge = $false; kind = 'build'
     job = 'Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes.' }
-  [pscustomobject]@{ role = 'tester';   agent = 'codex';       effort = 'medium'; once = $false; judge = $false
+  [pscustomobject]@{ role = 'tester';   agent = 'codex';       effort = 'medium'; once = $false; judge = $false; kind = 'check'
     job = 'Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code.' }
-  [pscustomobject]@{ role = 'reviewer'; agent = 'claude';      effort = 'high';   once = $false; judge = $true
+  [pscustomobject]@{ role = 'reviewer'; agent = 'claude';      effort = 'high';   once = $false; judge = $true;  kind = 'judge'
     job = 'Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review.' }
 )
 function Get-Team([string]$name) {
@@ -191,19 +194,39 @@ function Get-Team([string]$name) {
     $known = @('coding') + $(if ($teams) { @($teams.PSObject.Properties.Name) } else { @() }) | Select-Object -Unique
     throw "No team '$name'. Teams: $($known -join ', '). Add one under ""teams"" in relay-defaults.json."
   }
-  $list = @()
+  $list = @(); $explicitKind = @{}
   foreach ($r in $raw) {
     $role = ([string]$r.role).Trim().ToLower()
     if ($role -notmatch '^[a-z][a-z0-9-]*$') { throw "Team '$name': bad role name '$($r.role)' (use letters, digits, -)." }
+    $kind = Infer-RoleKind $role $r
+    $explicit = ($r.PSObject.Properties['kind'] -and ([string]$r.kind).Trim())
+    if ($explicit) { $explicitKind[$role] = $true }
+    if ($explicit -and $kind -notin @('plan', 'build', 'check', 'judge')) { throw "Team '$name': role '$role' has an unknown kind '$kind' (use plan, build, check or judge)." }
+    $judgeFlag = [bool]$r.judge
+    if ($explicit -and $judgeFlag -and $kind -ne 'judge') { throw "Team '$name': role '$role' has kind '$kind' and judge:true; only a judge-kind role may be a judge." }
+    if ($kind -eq 'judge') { $judgeFlag = $true }
+    $onceVal = $(if ($r.PSObject.Properties['once']) { [bool]$r.once } elseif ($kind -eq 'plan') { $true } else { $false })
+    $caps = @{}
+    if ($r.PSObject.Properties['caps'] -and $r.caps) { foreach ($p in $r.caps.PSObject.Properties) { $caps[$p.Name] = $p.Value } }
+    if ($caps.Count) {   # a misspelled cap silently does nothing: say so (V7)
+      $knownCaps = @(); foreach ($kv in (Get-RoleKindsDefault).Values) { $knownCaps += @($kv.Keys) }
+      foreach ($cn in @($caps.Keys)) { if ($cn -notin $knownCaps -or $cn -eq 'legacyKey') { Write-Warning "Team '$name': role '$role' has an unknown cap '$cn' (ignored). Caps: $((@($knownCaps | Where-Object { $_ -ne 'legacyKey' } | Sort-Object -Unique)) -join ', ')." } }
+    }
     $list += [pscustomobject]@{
-      role = $role; job = [string]$r.job; once = [bool]$r.once; judge = [bool]$r.judge
+      role = $role; job = [string]$r.job; once = $onceVal; judge = $judgeFlag; kind = $kind; caps = $caps
       agent = $(if ($r.agent) { ([string]$r.agent).ToLower() } else { 'claude' })
       effort = $(if ($r.effort) { ([string]$r.effort).ToLower() } else { 'default' })
     }
   }
   if (-not $list) { throw "Team '$name' has no roles." }
-  if (-not ($list | Where-Object judge)) { $list[-1].judge = $true }   # no judge named: the last role judges
+  if (-not ($list | Where-Object judge)) {
+    $last = $list[-1]
+    if ($explicitKind[$last.role] -and $last.kind -ne 'judge') { throw "Team '$name' has no judge role (say ""judge"": true on one role, or give the last role kind judge)." }
+    $last.judge = $true; $last.kind = 'judge'
+  }
   if (@($list | Where-Object judge).Count -gt 1) { throw "Team '$name' has more than one judge role." }
+  if (-not (@($list | Where-Object { $_.kind -eq 'build' }).Count)) { throw "Team '$name' has no build role (kind build)." }
+  foreach ($e in $list) { if (-not $e.kind) { throw "Team '$name': role '$($e.role)' needs a kind (plan, build, check or judge)." } }
   return ,$list
 }
 if (-not $Team) { $Team = [string](Default-Of 'team' 'coding') }
@@ -314,7 +337,49 @@ if ($cat) {
 }
 # Models that are worse value than a listed one (price or quality): used only when named explicitly, with a warning.
 $script:dominated = @(Sel-Of 'dominated' @() | ForEach-Object { ([string]$_).ToLower() })
-. (Join-Path $PSScriptRoot 'relay-select.ps1')
+# ---------- role kinds and capabilities (D-040, T-001) ----------
+# Every behaviour that used to key on a role name asks these instead. Built-in capabilities merge, per cell, under
+# relay-defaults.json "roleKinds". The refiner is not a team role: no kind alias and no caps.
+$script:roleKinds = Merge-RoleKinds (Default-Of 'roleKinds' $null)
+function Role-Kind([string]$role) {
+  $role = ([string]$role).Trim().ToLower()
+  if ($role -eq 'refiner') { return '' }
+  $r = @($script:teamRoles | Where-Object { $_.role -eq $role } | Select-Object -First 1)
+  if ($r.Count) {
+    if ($r[0].PSObject.Properties['kind'] -and $r[0].kind) { return [string]$r[0].kind }
+    return (Infer-RoleKind $role $r[0])
+  }
+  return ''
+}
+function Role-Has([string]$role, [string]$cap) {
+  $role = ([string]$role).Trim().ToLower()
+  $kind = Role-Kind $role
+  if (-not $kind) { return $false }
+  $r = @($script:teamRoles | Where-Object { $_.role -eq $role } | Select-Object -First 1)
+  if ($r.Count -and $r[0].PSObject.Properties['caps'] -and $r[0].caps -and $r[0].caps.Contains($cap)) { return $r[0].caps[$cap] }
+  if (-not $script:roleKinds) { $script:roleKinds = Merge-RoleKinds $null }
+  if ($script:roleKinds.Contains($kind) -and $script:roleKinds[$kind].Contains($cap)) { return $script:roleKinds[$kind][$cap] }
+  return $false
+}
+# May this role take a free OpenRouter model (freeModels cap, V3)? A role without a kind (the refiner) keeps today's
+# rule: yes. The judge-after-a-free-check rule ($script:selNoFree) still applies on top.
+function Role-MayFree([string]$role) { if (-not (Role-Kind $role)) { return $true }; return [bool](Role-Has $role 'freeModels') }
+# Ordered role -> kind map for the Herdr panel (status.json "kinds"); the panel reads it instead of guessing.
+function Team-Kinds { $m = [ordered]@{}; foreach ($tr in $script:teamRoles) { $m[$tr.role] = (Role-Kind $tr.role) }; return $m }
+# Does the Planner-Guide get the software parts (project types, kind labels for code)? Defaults to true for 'coding',
+# false for other teams. relay-defaults.json top-level "selectionLabels" may be a bool (all teams) or a team -> bool map.
+function Team-SelectionLabels {
+  $v = Default-Of 'selectionLabels' $null
+  if ($v -is [bool]) { return $v }
+  if ($v -and $v.PSObject.Properties[$script:Team]) { return [bool]$v.$script:Team }
+  return (-not $script:Team -or $script:Team -eq 'coding')
+}
+# F1 (T-001 re-review): selection.kinds are code kinds. A team without selectionLabels records no task kind, so its
+# stages never count as evidence for the coding kind matrix (selection-tuner groups rows by kind|role|model).
+function Team-Labels($lab) {
+  if (-not $lab -or -not $lab.kind -or (Team-SelectionLabels)) { return $lab }
+  return @{ kind = ''; size = [string]$lab.size; risk = [string]$lab.risk }
+}
 # The task refiner (D-035) is not a team role: its job text comes from selection.refiner.
 $rfDef = Sel-Of 'refiner' $null
 if ($rfDef -and $rfDef.job -and -not $script:jobOf['refiner']) { $script:jobOf['refiner'] = [string]$rfDef.job }
@@ -718,7 +783,8 @@ if (-not $Folder -or -not $Goal) {
               Where-Object { $_ } | Select-Object -Unique)
     $picked = @()
     foreach ($role in @($script:teamRoles | ForEach-Object { $_.role }) | Where-Object { $_ -in $used }) {
-      $ok = if ($role -eq 'executor') { @('high', 'xhigh', 'max') } else { $script:effortLevels }
+      $floor = Role-Has $role 'effortFloor'
+      $ok = if ($floor) { $fi = [array]::IndexOf($script:effortLevels, $floor); if ($fi -ge 0) { @($script:effortLevels[$fi..($script:effortLevels.Count - 2)]) } else { $script:effortLevels } } else { $script:effortLevels }
       $lvl = ''
       while ($lvl -notin $ok) { $lvl = (Ask ("  {0,-9} {1}" -f $role, ($ok -join '/')) $rec[$role]).ToLower() }
       $picked += "$role=$lvl"
@@ -784,7 +850,7 @@ if (-not $Folder -or -not $Goal) {
   if ($Queue) { Write-Host "  queue  : yes - planning splits the goal into tasks; you approve the queue; agents per task from each task's Relay: line" }
   Write-Host "  stages : $($Stages -replace ',', ' -> ')"
   if ($MaxRounds -gt 0) { Write-Host "  fixes  : up to $MaxRounds round(s) of $($Loop -replace ',', ' -> ')$(if ($AskEachRound) { ', asking you each time' })" }
-  Write-Host "  effort : $(Format-Effort (Parse-Effort $Effort))   (executor always high or above)"
+  Write-Host "  effort : $(Format-Effort (Parse-Effort $Effort))   (build roles always high or above)"
   $mp = Parse-Model $Model
   Write-Host "  models : $(if ($mp.Count) { ($mp.GetEnumerator() | ForEach-Object { "$($_.Key) $($_.Value)" }) -join ', ' } elseif ($RunProfile) { "profile $RunProfile (task Relay: lines still win)" } else { 'smart selection (task Relay: lines, project profile, defaults)' })"
   if ((Ask 'Start? y/n' 'y') -ne 'y') { Write-Host 'Cancelled.'; exit 0 }
@@ -830,8 +896,10 @@ $script:effortByRole = Parse-Effort $Effort
 $script:modelByRole = Parse-Model $Model
 $first = Parse-Stages $Stages
 $loopStages = Parse-Stages $Loop
-# Check every model name against its stage's agent now, not hours later when that stage starts.
-foreach ($st in @($first) + @($loopStages)) {
+# Check every model name against its stage's agent now, not hours later when that stage starts. With -MaxRounds 0
+# the fix loop never runs, so its (default) agents are not checked: '-Stages tester=claude -Model tester=sonnet
+# -MaxRounds 0' failed on 3 Dec because the default loop's tester is opencode.
+foreach ($st in @($first) + $(if ($MaxRounds -gt 0) { @($loopStages) } else { @() })) {
   if (-not $st) { continue }
   if ($st.Agent -eq 'here') {
     if ($script:modelByRole[$st.Role] -or ($script:effortByRole[$st.Role] -and $script:effortByRole[$st.Role] -ne 'default')) {
@@ -1338,11 +1406,11 @@ function Agent-Fits([string]$agent, [string]$role) {
 }
 # Last resort when every agent and the paid budget are out (allOut 'free-models'): a free OpenRouter model for any role.
 function Pick-FreeModel([string]$role) {
-  if (-not (Get-Command opencode -ErrorAction SilentlyContinue) -or -not (Free-Allowed) -or -not (OR-Key) -or $script:selNoFree) { return '' }
+  if (-not (Get-Command opencode -ErrorAction SilentlyContinue) -or -not (Free-Allowed) -or -not (OR-Key) -or $script:selNoFree -or -not (Role-MayFree $role)) { return '' }
   $live = Get-ORModels
   $chains = Oc-Of 'models' $null
   $ids = @()
-  foreach ($r in @($role, 'tester')) { if ($chains -and $chains.PSObject.Properties[$r]) { $ids += @($chains.$r) } }
+  foreach ($r in (@(Role-Keys $role (Role-Kind $role)) + (Legacy-KindKey 'check'))) { if ($chains -and $chains.PSObject.Properties[$r]) { $ids += @($chains.$r) } }
   $ids += 'openrouter/free'   # OpenRouter's own router across free tool-calling models
   foreach ($id in $ids) {
     foreach ($c in @($(if ($id -like '*:free' -or $id -eq 'openrouter/free') { $id } else { "$id`:free" }))) {
@@ -1433,7 +1501,7 @@ function Pick-AgyModel([string]$role) {
   foreach ($m in @((Fb-Of 'models' $null).antigravity)) {
     $m = ([string]$m).ToLower()
     if (-not $script:modelNames['antigravity'].Contains($m)) { continue }
-    if ($m -in $basic -and $role -ne 'tester') { continue }
+    if ($m -in $basic -and -not (Role-Has $role 'basicModels')) { continue }
     if (Model-OnPlan 'antigravity' $m) { continue }   # D-042: not on the user's plan
     if ($script:stageFinal -and $script:stageAgyAllowed.Count -and $m -notin $script:stageAgyAllowed) { continue }
     if (Quota-Out (Quota-Key 'antigravity' $m)) { continue }
@@ -1495,7 +1563,7 @@ function Plan-Stage($st, [string]$model, [string]$lvl) {
     if (-not $want -and $model -and $model -ne 'default') { $want = $model }
     $trial = if (-not $want) { Pick-TrialModel $role } else { '' }
     if ($want -and -not (Quota-Out "opencode/$want")) { $plan.model = $want }
-    elseif ($trial) { $plan.model = $trial; $plan.trial = $true; $plan.info += "trial: $trial for this $role stage (1 in $((Default-Of 'scout' $null).trialEvery) tester stages, picked by the model scout)" }
+    elseif ($trial) { $plan.model = $trial; $plan.trial = $true; $plan.info += "trial: $trial for this $role stage (1 in $((Default-Of 'scout' $null).trialEvery) check stages, picked by the model scout)" }
     else {
       $m = Pick-OpenCodeModel $role
       if ($m) { $plan.model = $m; $plan.info += "OpenCode picked $m for the $role" }
@@ -1535,11 +1603,14 @@ function Plan-Stage($st, [string]$model, [string]$lvl) {
   $levels = @('low', 'medium', 'high', 'xhigh', 'max')
   $isOnce = [bool]($script:teamRoles | Where-Object { $_.role -eq $role -and $_.once })
   $isJudge = ($role -eq $script:judgeRole)
-  $mayLower = ($role -in @(Fb-Of 'lowerEffortRoles' @('tester', 'reviewer'))) -and $role -ne 'executor' -and -not $isOnce -and
-              (-not $isJudge -or $script:round -ge 1)
+  $le = Role-Has $role 'lowerEffort'
+  $leFix = [bool]($le -and $le.fixRoundsOnly)
+  $leFloor = if ($le -and $le.floor) { [string]$le.floor } else { 'low' }
+  $mayLower = [bool]$le -and (Role-InList $role (Role-Kind $role) @(Fb-Of 'lowerEffortRoles' @('tester', 'reviewer'))) -and -not $isOnce -and
+              (-not $leFix -or $script:round -ge 1)
   if ($mayLower -and $plan.agent -in @('claude', 'codex') -and $plan.effort -in $levels) {
     $used = Plan-UsedPercent $plan.agent
-    $floor = if ($isJudge) { 'medium' } else { 'low' }
+    $floor = $leFloor
     $ix = [array]::IndexOf($levels, $plan.effort)
     if ($used -ge [double](Fb-Of 'lowerEffortAtPercent' 85) -and $ix -gt [array]::IndexOf($levels, $floor)) {
       $plan.notes += "$($plan.agent) plan use is at $([int]$used) %: $role effort $($plan.effort) -> $($levels[$ix - 1]) to stretch the quota"
@@ -1672,7 +1743,7 @@ function Free-Allowed {
 # Trials (D-032): 1 in scout.trialEvery tester stages tries the model scout's trial model (usage/model-scout.json),
 # only on projects that may use free models and only when that model is free, listed with tool calling and not out.
 function Pick-TrialModel([string]$role) {
-  if ($role -ne 'tester' -or -not (Free-Allowed) -or -not (OR-Key) -or $script:selNoFree) { return '' }
+  if (-not (Role-Has $role 'trials') -or -not (Free-Allowed) -or -not (OR-Key) -or $script:selNoFree -or -not (Role-MayFree $role)) { return '' }
   $every = 5; $sc = Default-Of 'scout' $null; if ($sc -and $sc.trialEvery) { $every = [int]$sc.trialEvery }
   if ($every -le 0) { return '' }
   $cf = Join-Path $script:usageDir 'trial-counter.json'
@@ -1691,14 +1762,14 @@ function Pick-TrialModel([string]$role) {
 function Pick-OpenCodeModel([string]$role, [string[]]$skip = @()) {
   if (-not (OR-Key)) { return '' }   # no OpenRouter key: OpenCode can't run any model, so it never gets a stage
   $chains = Oc-Of 'models' $null
-  $chain = @()
-  if ($chains -and $chains.PSObject.Properties[$role]) { $chain = @($chains.$role) }
-  elseif ($chains -and $chains.PSObject.Properties['tester']) { $chain = @($chains.tester) }
+  $chain = @(Pick-ByRole $chains $role (Role-Kind $role) $null | Where-Object { $_ })   # @($null) has Count 1 in PS 5.1 (V4)
+  $ck = Legacy-KindKey 'check'   # no chain of its own: the check kind's chain (cheap, tool-calling models)
+  if ($chain.Count -eq 0 -and $chains -and $chains.PSObject.Properties[$ck]) { $chain = @($chains.$ck) }
   $live = Get-ORModels
   # Paid models only while this period's spend is under the paced share (weekly by default) and under budgetStopPercent.
   $bud = OR-Budget
   $budgetLow = $bud -and -not $bud.paidOk
-  $free = Free-Allowed
+  $free = (Free-Allowed) -and (Role-MayFree $role)
   foreach ($id in $chain) {
     $id = [string]$id
     $cands = @()
@@ -1757,7 +1828,7 @@ $script:spend = @{ all = 0.0; openrouter = 0.0; tokens = [int64]0 }
 $script:selNoFree = $false         # this stage may not use a free OpenRouter model (escalated tester, judge after a free tester)
 function Reset-JobSel {
   $script:job = @{ testerEscalate = $false; missedModels = @(); roundTesters = @(); roundTesterFree = $false; roundBase = ''
-                   explore = $null; refined = $false; startN = [int]$script:n; startHead = ''; fixBase = '' }
+                   explore = $null; refined = $false; startN = [int]$script:n; startHead = ''; fixBase = ''; buildSkip = $null; buildSkipTask = $null }
 }
 Reset-JobSel
 $script:projProfile = $null; $script:projProfileAt = [datetime]::MinValue
@@ -1846,8 +1917,10 @@ function Get-SelLayers($taskInfo) {
   }
   # The task's labels (D-035): kind x risk x size -> role chains across all agents (as the daily tuner ordered them).
   # Still the task's own level, but not "named": step-down and exploration may move these.
-  if ($taskInfo -and $taskInfo.labels -and $taskInfo.labels.kind) {
-    $kp = Kind-Profile $taskInfo.labels $gs (Get-Tuning)
+  # Only teams with selectionLabels (coding by default): the kinds are code kinds; another team's role keeps its own
+  # agent even when its planner wrote a 'Kind:' line (L1, marketing live run 3 Dec).
+  if ($taskInfo -and $taskInfo.labels -and $taskInfo.labels.kind -and (Team-SelectionLabels)) {
+    $kp = Kind-Profile $taskInfo.labels $gs (Get-Tuning) (@('executor') + @($script:teamRoles | Where-Object { (Role-Kind $_.role) -eq 'build' } | ForEach-Object { $_.role }))
     if ($kp) { $layers += @{ source = 'kind'; roles = (Convert-Profile $kp); profile = "kind=$($taskInfo.labels.kind)" } }
     else { Write-Host "  $($taskInfo.id): unknown kind '$($taskInfo.labels.kind)' (selection.kinds); using the other levels." -ForegroundColor DarkYellow }
   }
@@ -1939,7 +2012,7 @@ function OR-BudgetReason([string]$id, [string]$role) {
   $cap = [double](Sel-Budget 'runCapUsd' 3.0); $scap = [double](Sel-Budget 'stageCapUsd' 1.5)
   $left = $cap - $script:spend.openrouter
   if ($left -le 0) { return "the run's OpenRouter budget (`$$cap) is spent" }
-  $est = Estimate-ORCost $id $role (Stat-Rows) (Get-ORModels) (Sel-Of 'typicalTokens' $null)
+  $est = Estimate-ORCost $id $role (Stat-Rows) (Get-ORModels) (Sel-Of 'typicalTokens' $null) (Role-Kind $role)
   if ($est -ge 0 -and $est -gt [math]::Min($scap, $left)) { return ("a {0} stage on {1} usually costs ~`${2:N2}, over the {3}" -f $role, $id, $est, $(if ($scap -le $left) { "stage cap (`$$scap)" } else { "run budget left (`$$([math]::Round($left, 2)))" })) }
   return ''
 }
@@ -1977,6 +2050,7 @@ function Candidate-Fits($c, [string]$role) {
     if (Quota-Out "opencode/$id") { return "$id is out of quota" }
     if (Sel-IsFree 'opencode' $id $live) {
       if ($script:selNoFree) { return 'a free model may not be the only check here' }
+      if (-not (Role-MayFree $role)) { return "the $role role may not use free models (freeModels)" }
       if (-not (Free-Allowed)) { return 'this project may not use free models' }
       return ''
     }
@@ -1991,9 +2065,11 @@ function Get-Demoted([string]$role) {
   $set = @{}
   $proj = Split-Path $Folder -Leaf; $since = (Get-Date).AddDays(-30)
   $miss = Join-Path $script:usageDir 'tester-misses.jsonl'
-  if ($role -eq 'tester' -and (Test-Path $miss)) {
+  if ((Role-Has $role 'passFail') -and (Test-Path $miss)) {
+    $cm = ($role -eq (Legacy-KindKey 'check'))
     $g = @([IO.File]::ReadAllLines($miss) | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } |
-           Where-Object { $_.project -eq $proj -and [datetime]$_.at -ge $since } | Group-Object { "$($_.agent):$($_.model)" })
+           Where-Object { $_.project -eq $proj -and [datetime]$_.at -ge $since -and (([string]$_.role -eq $role) -or (-not $_.role -and $cm)) } |
+           Group-Object { "$($_.agent):$($_.model)" })
     foreach ($x in $g) { if ($x.Count -ge 2) { $set[$x.Name] = "missed a failing criterion $($x.Count) times in 30 days" } }
   }
   $st = @(Stat-Rows | Where-Object { $_.project -eq $proj -and $_.role -eq $role -and $_.at -and [datetime]$_.at -ge $since } | Group-Object { "$($_.agent):$($_.model)" })
@@ -2012,7 +2088,7 @@ function Select-StageModel($st) {
   $layers = Get-SelLayers $ti
   $teamRole = $script:teamRoles | Where-Object { $_.role -eq $role } | Select-Object -First 1
   $baseEff = if ($teamRole -and $teamRole.effort -ne 'default') { [string]$teamRole.effort } else { '' }
-  $res = Resolve-Role $role $layers @{ agent = [string]$st.Agent; effort = $baseEff } (Sel-Of 'agentModels' $null)
+  $res = Resolve-Role $role $layers @{ agent = [string]$st.Agent; effort = $baseEff } (Sel-Of 'agentModels' $null) (Role-Keys $role (Role-Kind $role))
   $cands = @($res.candidates); $info = @($res.notes)
   # D-039: an agent the project denies is never part of a chain (2026-11-28: T-042's refiner chain still showed
   # codex:sol from the kind matrix). Left out here, so it is neither shown nor used.
@@ -2027,35 +2103,40 @@ function Select-StageModel($st) {
   # A free tester never is the only check: the judge after it may not be free (and doesn't step down), and a tester
   # that passed what the judge then failed is escalated for the rest of this task.
   if ($isJudge -and $script:job.roundTesterFree) { $script:selNoFree = $true }
-  if ($role -eq 'tester' -and $script:job.testerEscalate) {
+  if ((Role-Has $role 'escalateOnMiss') -and $script:job.testerEscalate) {
     $script:selNoFree = $true
     $keep = @($cands | Where-Object { -not (Sel-IsFree $_.agent $_.model (Get-ORModels)) -and ("$($_.agent):$($_.model)" -notin $script:job.missedModels) })
     if (-not $keep.Count) {
       $esc = Sel-Of 'escalate' $null
-      $spec = if ($esc -and $esc.PSObject.Properties['tester']) { [string]$esc.tester } else { 'claude:sonnet@high' }
+      $spec = [string](Pick-ByRole $esc $role (Role-Kind $role) 'claude:sonnet@high')
       # (Parse-Chain returns its list as one object: iterate it with foreach, not a pipeline.)
       $keep = @(); foreach ($x in (Parse-Chain $spec)) { $keep += ,@{ agent = $x.agent; model = $x.model; effort = $x.effort; agentFrom = 'escalate'; modelFrom = 'escalate'; effortFrom = 'escalate'; explicitModel = $true } }
     }
-    $info += "escalated: this task's tester passed work the $($script:judgeRole) then failed, so a stronger tester checks now"
+    $info += "escalated: this task's check role passed work the $($script:judgeRole) then failed, so a stronger check role checks now"
     $cands = $keep
   }
   # Simple re-check: a fix round whose code change is small. Testers (and the judge) may step one model down.
   $recheck = $false
   $sd = Sel-Of 'stepDown' $null
-  if ($sd -and $script:round -ge 1 -and $role -ne 'executor' -and -not $isOnce -and $role -in @($sd.roles) -and
-      -not ($role -eq 'tester' -and $script:job.testerEscalate) -and -not ($isJudge -and $script:job.roundTesterFree)) {
+  if ($sd -and $script:round -ge 1 -and [bool](Role-Has $role 'stepDown') -and -not $isOnce -and (Role-InList $role (Role-Kind $role) @($sd.roles)) -and
+      -not ((Role-Has $role 'escalateOnMiss') -and $script:job.testerEscalate) -and -not ($isJudge -and $script:job.roundTesterFree)) {
     $chg = Changed-Lines $Folder $script:job.roundBase $script:gitExe
     if ($chg -ge 0 -and $chg -le [int]$sd.maxChangedLines) {
       $rc = $null
-      foreach ($L in $layers) { if ($L.roles["$role.recheck"]) { $rc = $L; break } }
+      foreach ($L in $layers) {
+        foreach ($k in @(Role-Keys $role (Role-Kind $role))) { if ($L.roles.Contains("$k.recheck")) { $rc = $L; break } }
+        if ($rc) { break }
+      }
       if ($rc) {
-        $r2 = Resolve-Role "$role.recheck" $layers @{ agent = [string]$st.Agent; effort = $baseEff } (Sel-Of 'agentModels' $null)
+        $rkeys = @(Role-Keys $role (Role-Kind $role) | ForEach-Object { "$_.recheck" })
+        $r2 = Resolve-Role "$role.recheck" $layers @{ agent = [string]$st.Agent; effort = $baseEff } (Sel-Of 'agentModels' $null) $rkeys
         $cands = @($r2.candidates); $recheck = $true
         $info += "re-check after a small fix ($chg changed lines): $(($cands | ForEach-Object { Format-Cand $_ }) -join ' | ') from the $($rc.source) level"
       } else {
         foreach ($c in $cands) {
           if ($c.explicitModel -or -not $c.model) { continue }
-          $floor = ''; if ($sd.floor -and $sd.floor.PSObject.Properties[$role] -and $sd.floor.$role.PSObject.Properties[$c.agent]) { $floor = [string]$sd.floor.$role.($c.agent) }
+          $floor = ''; $fl = Pick-ByRole $sd.floor $role (Role-Kind $role) $null
+          if ($fl -and $fl.PSObject.Properties[$c.agent]) { $floor = [string]$fl.($c.agent) }
           $dn = Step-Down $c.agent $c.model $sd.ladders $floor
           if ($dn) { $info += "re-check after a small fix ($chg changed lines): $($c.agent) $($c.model) -> $dn"; $c.model = $dn; $c.modelFrom = 'step-down'; $recheck = $true }
         }
@@ -2065,9 +2146,9 @@ function Select-StageModel($st) {
   # Exploration (D-035): 1 in N low-risk tasks tries one model cheaper for the executor and tester, on plan agents only,
   # so the tuner learns where a cheaper model is enough. Never models named at the stage/task/run level.
   $explored = $false
-  $lab = if ($ti) { $ti.labels } else { $null }
+  $lab = if ($ti) { Team-Labels $ti.labels } else { $null }
   $ex = Sel-Of 'explore' $null
-  if ($ex -and $script:round -eq 0 -and $role -in @($ex.roles) -and $role -ne $script:judgeRole -and -not $recheck -and $lab -and $lab.risk -eq 'low' -and $lab.size -ne 'L') {
+  if ($ex -and $script:round -eq 0 -and (Role-Has $role 'explore') -and (Role-InList $role (Role-Kind $role) @($ex.roles)) -and $role -ne $script:judgeRole -and -not $recheck -and $lab -and $lab.risk -eq 'low' -and $lab.size -ne 'L') {
     if ($null -eq $script:job.explore) {
       $script:job.explore = $false
       $every = [int]$ex.every
@@ -2077,13 +2158,13 @@ function Select-StageModel($st) {
         $n++
         try { [IO.File]::WriteAllText($cf, ((@{ lowRisk = $n }) | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch {}
         $script:job.explore = ($n % $every -eq 0)
-        if ($script:job.explore) { $info += "exploring: this low-risk task (1 in $every) tries one model cheaper for $(@($ex.roles) -join ' and '), so the tuner can learn" }
+        if ($script:job.explore) { $info += "exploring: this low-risk task (1 in $every) tries one model cheaper for $(@($script:teamRoles | Where-Object { (Role-Has $_.role 'explore') -and (Role-InList $_.role (Role-Kind $_.role) @($ex.roles)) } | ForEach-Object { $_.role }) -join ' and '), so the tuner can learn" }
       }
     }
     if ($script:job.explore) {
       foreach ($c in $cands) {
         if ($c.explicitModel -or -not $c.model -or $c.agent -notin @('claude', 'codex')) { continue }
-        $floor = ''; if ($ex.floor -and $ex.floor.PSObject.Properties[$role] -and $ex.floor.$role.PSObject.Properties[$c.agent]) { $floor = [string]$ex.floor.$role.($c.agent) }
+        $floor = ''; $exf = Pick-ByRole $ex.floor $role (Role-Kind $role) $null; if ($exf -and $exf.PSObject.Properties[$c.agent]) { $floor = [string]$exf.($c.agent) }
         $dn = Step-Down $c.agent $c.model $sd.ladders $floor
         if ($dn) { $info += "exploring: $($c.agent) $($c.model) -> $dn"; $c.model = $dn; $c.modelFrom = 'explore'; $explored = $true }
       }
@@ -2096,7 +2177,7 @@ function Select-StageModel($st) {
       foreach ($c in $cands) { if ($c.effortFrom -notin @('stage', 'task', 'run')) { $c.effort = [string]$pl.bigEffort; $c.effortFrom = 'project size' } }
     }
   }
-  if ($script:selNoFree) { $cands = @($cands | Where-Object { -not (Sel-IsFree $_.agent $_.model (Get-ORModels)) }) }
+  if ($script:selNoFree -or -not (Role-MayFree $role)) { $cands = @($cands | Where-Object { -not (Sel-IsFree $_.agent $_.model (Get-ORModels)) }) }
   if (-not $cands.Count) { $cands = @(@{ agent = [string]$st.Agent; model = ''; effort = $baseEff; agentFrom = 'team'; modelFrom = ''; effortFrom = 'team'; explicitModel = $false }) }
   # Equally good candidates (a~b) start where the plan has the most quota left (D-035).
   $cands = Sort-ByHeadroom $cands { param($c) Pool-Headroom $c }
@@ -2140,7 +2221,7 @@ function Select-StageModel($st) {
 function Write-StageStats($entry) {
   try {
     $row = [ordered]@{ at = (Get-Date).ToString('o'); project = (Split-Path $Folder -Leaf); relay = $script:relayStart.ToString('o')
-      task = [string]$entry.task; round = [int]$entry.round; n = [int]$entry.n; role = $entry.role; agent = $entry.agent
+      task = [string]$entry.task; round = [int]$entry.round; n = [int]$entry.n; role = $entry.role; roleKind = [string](Role-Kind $entry.role); agent = $entry.agent
       model = [string]$entry.model; effort = [string]$entry.effort; minutes = $entry.minutes; state = $entry.state
       verdict = [string]$entry.verdict; judge = ($entry.role -eq $script:judgeRole); switches = @($entry.switches).Count
       tokens = $(if ($entry.usage -and $entry.usage.tokens) { [int64]$entry.usage.tokens } else { $null })
@@ -2213,6 +2294,7 @@ function Write-Status([string]$state, $st = $null, [string]$label = '', [string]
       # $script: on purpose: PowerShell scoping is dynamic, so a bare $Stages/$Loop here would read Run-Pass's
       # $stages / Run-Job's $loop (lists of stage objects) when Write-Status is called from inside them.
       config   = [ordered]@{ team = $script:Team; judge = $script:judgeRole; stages = [string]$script:Stages; loop = [string]$script:Loop
+                             kinds = (Team-Kinds)
                              effort = [string]$script:Effort; model = [string]$script:Model; askEachRound = [bool]$script:AskEachRound
                              profile = [string]$script:RunProfile; globalProfile = [string](Sel-Of 'profile' 'team')
                              projectProfile = $(if ($script:projProfile -and $script:projProfile.PSObject.Properties['default']) { [string]$script:projProfile.default } else { '' })
@@ -2769,8 +2851,13 @@ function New-AgentLaunch([string]$agent, [string]$role, [string]$modelName, [str
   $argv = [object[]]$script:agents[$agent]
   $modelArgs = @(Model-Args $agent $modelName)
   $argv = $argv + $modelArgs
-  # The executor's mistakes cost whole fix rounds: it always thinks at high or above (user's rule, D-008).
-  if ($role -eq 'executor' -and $lvl -notin @('xhigh', 'max')) { $lvl = 'high' }
+  # A build role's mistakes cost whole fix rounds: it always thinks at its floor or above (user's rule, D-008).
+  $floor = Role-Has $role 'effortFloor'
+  if ($floor) {
+    $lv = @('low', 'medium', 'high', 'xhigh', 'max')
+    $fi = [array]::IndexOf($lv, ([string]$floor).ToLower()); $li = [array]::IndexOf($lv, ([string]$lvl).ToLower())
+    if ($fi -ge 0 -and $li -lt $fi) { $lvl = [string]$floor }
+  }
   # Antigravity's non-Gemini models reject --effort and silently fall back to Gemini, so none for them.
   if ($agent -eq 'antigravity') {
     $short = if ($modelArgs.Count) { Model-Short 'antigravity' ([string]$modelArgs[-1]) } else { Model-Short 'antigravity' $script:agyDefaultRaw }
@@ -3167,21 +3254,18 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
     if ($gs.Code -eq 0) { Write-Host "  overnight: now on branch $($script:nightBranch)." -ForegroundColor Yellow }
     else { Write-Host "  overnight: couldn't create $($script:nightBranch) ($($gs.Err.Trim())); staying on the current branch." -ForegroundColor Yellow; $script:nightBranch = '' }
   }
-  # Waste cut (D-034): no executor when the task's build is already committed and nothing was asked for since
-  # (seen 2026-11-26: a restarted queue paid an executor stage to find T-035 already done).
-  if ($st.Role -eq 'executor' -and $script:round -eq 0 -and [bool](Sel-Of 'skipExecutorWhenDone' $true) -and -not $script:overrides.Contains('executor')) {
-    $ti = Read-TaskInfo $Folder (Find-RunTask)
-    if ($ti -and (Test-ExecutorDone $Folder $ti $script:gitExe)) {
-      $script:n++
-      $skip = [ordered]@{ n = $script:n; role = $st.Role; agent = ''; here = $false; label = $label; round = 0; task = $ti.id
-                          model = ''; effort = ''; state = 'not needed'; started = (Get-Date).ToString('o'); finished = (Get-Date).ToString('o')
-                          minutes = 0; terminal = ''; by = 'relay'; verdict = ''; session = ''; usage = $null; cleaned = @()
-                          switches = @("$(Get-Date -Format HH:mm) skipped: $($ti.id) is '$($ti.status)' with its work committed and no changes requested") }
-      [void]$script:history.Add($skip)
-      Write-Host "`n[$($script:n)] executor not needed: $($ti.id) is '$($ti.status)', its work is committed and nothing was requested since." -ForegroundColor DarkCyan
-      Write-Status 'running'
-      return
-    }
+  # Waste cut (D-034, Get-BuildSkip; seen 2026-11-26: a restarted queue paid an executor stage to find T-035 done).
+  $ti = Get-BuildSkip $st.Role
+  if ($ti) {
+    $script:n++
+    $skip = [ordered]@{ n = $script:n; role = $st.Role; agent = ''; here = $false; label = $label; round = 0; task = $ti.id
+                        model = ''; effort = ''; state = 'not needed'; started = (Get-Date).ToString('o'); finished = (Get-Date).ToString('o')
+                        minutes = 0; terminal = ''; by = 'relay'; verdict = ''; session = ''; usage = $null; cleaned = @()
+                        switches = @("$(Get-Date -Format HH:mm) skipped: $($ti.id) is '$($ti.status)' with its work committed and no changes requested") }
+    [void]$script:history.Add($skip)
+    Write-Host "`n[$($script:n)] $($st.Role) not needed: $($ti.id) is '$($ti.status)', its work is committed and nothing was requested since." -ForegroundColor DarkCyan
+    Write-Status 'running'
+    return
   }
   $script:n++
   $i = $script:n
@@ -3189,16 +3273,16 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   $rules = if ($NoRulesCheck) { '' } else { 'Start your reply with one line naming the global rules you follow and your signature. ' }
   $verdictAsk = if ($st.Role -eq $script:judgeRole) { ' The second line of that file must be exactly APPROVED or CHANGES_REQUESTED.' } else { '' }
   # D-034: the tester says whether everything passed, so a tester that passes what the judge then fails is noticed.
-  $testAsk = if ($st.Role -eq 'tester' -and $st.Role -ne $script:judgeRole) { ' The second line of that file must be exactly PASS (every acceptance criterion passes) or FAIL.' } else { '' }
+  $testAsk = if ((Role-Has $st.Role 'passFail') -and $st.Role -ne $script:judgeRole) { ' The second line of that file must be exactly PASS (every acceptance criterion passes) or FAIL.' } else { '' }
   $job = if ($script:jobOf[$st.Role]) { "Your job as the $($st.Role): $($script:jobOf[$st.Role].TrimEnd('.')). " } else { '' }
   # A planning role (once) classifies the project and labels its tasks (D-035).
-  if ($script:teamRoles | Where-Object { $_.role -eq $st.Role -and $_.once }) { $context = (Planner-Guide) + $context }
+  if (Role-Has $st.Role 'planGuide') { $context = (Planner-Guide) + $context }
   # A stage that was stopped before this one left its work somewhere: say where (D-039).
   if ($script:carryNote) { $context = $script:carryNote + $context; $script:carryNote = '' }
   # Stable text first, the parts that change per stage last: providers cache a prompt's unchanged beginning (D-034).
   $msg = "${rules}You are the $($st.Role) in an automatic agent relay (team $Team). $job" +
          "Follow the Shared Project Protocol: read .ai/ first (bootstrap it if missing), " +
-         "do only the $($st.Role) part, then finish every end-of-session step (stop every server, watcher and test run you started and free their ports, STATE, HANDOFF for the $next, one LOG line, commit). " +
+         "do only the $($st.Role) part, then finish every end-of-session step (stop every server, watcher and background run you started and free their ports, STATE, HANDOFF for the $next, one LOG line, commit). " +
          "Project goal: $goalText. This stage: $label. $context" +
          "As your very last action, after the commit, create the file .ai/relay/stage-$i.done whose first line is your signature.$verdictAsk$testAsk Then stop."
 
@@ -3388,7 +3472,7 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
     # D-039: executors that hit the time limit used to leave everything uncommitted (2026-11-27: two 120-min stages,
     # nothing committed, each round ~3 hours). At 75 % of the limit: commit now.
     $nudgeRoles = @(Sel-Of 'commitNudgeRoles' @('executor'))
-    if (-not $nudged75 -and -not $here -and -not $script:watch.limit -and $st.Role -in $nudgeRoles -and $TimeoutMin -gt 0 -and $worked -ge 0.75 * $TimeoutMin) {
+    if (-not $nudged75 -and -not $here -and -not $script:watch.limit -and [bool](Role-Has $st.Role 'commitNudge') -and (Role-InList $st.Role (Role-Kind $st.Role) @($nudgeRoles)) -and $TimeoutMin -gt 0 -and $worked -ge 0.75 * $TimeoutMin) {
       $left = [int]($TimeoutMin - $worked)
       # D-042 (B3): not typed while a menu is open; tried again next time round.
       if (Send-Nudge ([string]$tab.terminal) ("Time is nearly up: about $left of $TimeoutMin minutes left for this stage. Commit what you have now (work in progress is fine). " +
@@ -3467,7 +3551,7 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
     if ($entry.testResult) { $extra = "  |  tests: $($entry.testResult)" }
   }
   if ($testAsk -and (Test-Path $marker)) {
-    $script:job.roundTesters += ,@{ agent = $entry.agent; model = [string]$entry.model; free = [bool]$entry.free; result = $entry.testResult; n = $i }
+    $script:job.roundTesters += ,@{ agent = $entry.agent; model = [string]$entry.model; free = [bool]$entry.free; result = $entry.testResult; n = $i; role = [string]$st.Role; roleKind = [string](Role-Kind $st.Role) }
     if ($entry.free) { $script:job.roundTesterFree = $true }
   }
   if ($st.Role -eq $script:judgeRole) {
@@ -3482,10 +3566,10 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
         $script:job.missedModels += "$($t.agent):$($t.model)"
         try {
           $row = [ordered]@{ at = (Get-Date).ToString('o'); project = (Split-Path $Folder -Leaf); relay = $script:relayStart.ToString('o'); task = [string]$entry.task; stage = $t.n
-                             agent = $t.agent; model = $t.model; free = $t.free; judgeStage = $i }
+                             agent = $t.agent; model = $t.model; free = $t.free; judgeStage = $i; role = [string]$t.role; roleKind = [string]$t.roleKind }
           [IO.File]::AppendAllText((Join-Path $script:usageDir 'tester-misses.jsonl'), (($row | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
         } catch {}
-        Write-Host "  the tester in stage $($t.n) ($($t.agent) $($t.model)) said PASS, but the $($script:judgeRole) asked for changes: the next tester is escalated." -ForegroundColor Magenta
+        Write-Host "  the check role in stage $($t.n) ($($t.agent) $($t.model)) said PASS, but the $($script:judgeRole) asked for changes: the next check role is escalated." -ForegroundColor Magenta
       }
     }
   }
@@ -3621,16 +3705,32 @@ function Pick-Replacement($st, $entry, [bool]$noPaidOR) {
   return $p
 }
 
+# Waste cut (D-034): skip a build stage when the task's build is already committed and nothing was asked for since.
+# Returns that task's info (skip) or $null (run). Decided once per pass, at its first build role (V5): a later build
+# role (a video team's editor after its cutter) follows that decision, so the cutter's own commit never skips the editor.
+function Get-BuildSkip([string]$role) {
+  if ($script:round -ne 0) { return $null }
+  $exempt = -not (Role-Has $role 'skipWhenDone') -or -not [bool](Sel-Of 'skipExecutorWhenDone' $true) -or $script:overrides.Contains($role)
+  # A build role that runs anyway (switched, or its cap off) settles the pass: the later build roles run too (W1).
+  if ($exempt) { if ((Role-Kind $role) -eq 'build' -and $null -eq $script:job.buildSkip) { $script:job.buildSkip = $false }; return $null }
+  if ($null -eq $script:job.buildSkip) {
+    $ti = Read-TaskInfo $Folder (Find-RunTask)
+    $script:job.buildSkip = [bool]($ti -and (Test-ExecutorDone $Folder $ti $script:gitExe)); $script:job.buildSkipTask = $ti
+  }
+  if ($script:job.buildSkip) { return $script:job.buildSkipTask }
+  return $null
+}
 function Run-Pass($stages, [string]$label, [string]$context) {
+  $script:job.buildSkip = $null; $script:job.buildSkipTask = $null   # skip-when-done is decided once per pass (V5)
   for ($k = 0; $k -lt $stages.Count; $k++) {
     $next = if ($k + 1 -lt $stages.Count) { $stages[$k + 1].Role } else { 'next agent or the user' }
     # D-035: a Size L or high-risk task gets a refiner stage before its first build (not when the work is done already).
-    if ($stages[$k].Role -eq 'executor' -and $script:round -eq 0 -and -not $script:job.refined) {
+    if ((Role-Has $stages[$k].Role 'refinerBefore') -and $script:round -eq 0 -and -not $script:job.refined) {
       $ti = Read-TaskInfo $Folder (Find-RunTask)
       if ($ti -and (Needs-Refiner $ti.labels $script:sel) -and -not (Test-ExecutorDone $Folder $ti $script:gitExe)) {
         $script:job.refined = $true
         Write-Host "  $($ti.id) is $(@($ti.labels.size, $ti.labels.risk | Where-Object { $_ }) -join ', '): a refiner sharpens its task file first." -ForegroundColor DarkCyan
-        Run-Stage ([pscustomobject]@{ Role = 'refiner'; Agent = 'claude' }) $label 'executor' $context
+        Run-Stage ([pscustomobject]@{ Role = 'refiner'; Agent = 'claude' }) $label $stages[$k].Role $context
       }
     }
     Run-Stage $stages[$k] $label $next $context
@@ -3643,11 +3743,13 @@ function Write-TaskOutcome([string]$id) {
     $mine = @($script:history | Where-Object { [int]$_.n -gt [int]$script:job.startN -and $_.task -eq $id })
     if (-not $mine.Count) { return }
     $ti = Read-TaskInfo $Folder $id
-    $lab = if ($ti) { $ti.labels } else { @{ kind = ''; size = ''; risk = '' } }
+    $lab = if ($ti) { Team-Labels $ti.labels } else { @{ kind = ''; size = ''; risk = '' } }
     $cost = @($mine | Where-Object { $_.usage -and $null -ne $_.usage.cost } | ForEach-Object { [double]$_.usage.cost })
     $tok = @($mine | Where-Object { $_.usage -and $_.usage.tokens } | ForEach-Object { [double]$_.usage.tokens })
     $models = [ordered]@{}
     foreach ($h in $mine) { if ($h.agent -and -not $models.Contains($h.role) -and $h.state -ne 'not needed') { $models[$h.role] = "$($h.agent):$(Model-Short ([string]$h.agent) ([string]$h.model))" } }
+    $rkinds = [ordered]@{}
+    foreach ($h in $mine) { if ($h.role -and -not $rkinds.Contains($h.role)) { $rkinds[$h.role] = (Role-Kind $h.role) } }
     $row = [ordered]@{ at = (Get-Date).ToString('o'); project = (Split-Path $Folder -Leaf); relay = $script:relayStart.ToString('o'); task = $id
       kind = $lab.kind; size = $lab.size; risk = $lab.risk; projectType = $(if ((Get-ProjectProfile)) { [string](Get-ProjectProfile).projectType } else { '' })
       verdict = [string]$script:verdict; rounds = [int]$script:jobRounds
@@ -3657,7 +3759,7 @@ function Write-TaskOutcome([string]$id) {
       takeovers = @($mine | ForEach-Object { @($_.switches) } | Where-Object { $_ -match 'took over' }).Count
       stages = $mine.Count; minutes = [math]::Round((@($mine | ForEach-Object { [double]$_.minutes }) | Measure-Object -Sum).Sum, 1)
       cost = [math]::Round(($cost | Measure-Object -Sum).Sum, 4); tokens = [int64](($tok | Measure-Object -Sum).Sum)
-      explore = [bool]$script:job.explore; refined = [bool]$script:job.refined; models = $models }
+      explore = [bool]$script:job.explore; refined = [bool]$script:job.refined; models = $models; roleKinds = $rkinds }
     [IO.File]::AppendAllText((Join-Path $script:usageDir 'task-outcomes.jsonl'), (($row | ConvertTo-Json -Compress -Depth 4) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
   } catch { Write-Host "  couldn't record the task outcome ($($_.Exception.Message))." -ForegroundColor DarkGray }
 }
@@ -3689,7 +3791,8 @@ if ($Explain) {
     Write-Host "`n== $(if ($id) { $id } else { 'no task (the run''s own settings)' }) ==" -ForegroundColor Cyan
     if ($ti) {
       Write-Host "  status $(if ($ti.status) { $ti.status } else { '?' }); $(if ($ti.relayLine) { $ti.relayLine.Trim() } else { 'no Relay: line' })" -ForegroundColor DarkGray
-      if (Test-ExecutorDone $Folder $ti $script:gitExe) { Write-Host '  executor: not needed (work committed, nothing requested)' -ForegroundColor DarkCyan }
+      $skr = @($roles | Where-Object { Role-Has $_.Role 'skipWhenDone' } | ForEach-Object { $_.Role })
+      if ($skr.Count -and (Test-ExecutorDone $Folder $ti $script:gitExe)) { Write-Host "  $($skr -join ', '): not needed (work committed, nothing requested)" -ForegroundColor DarkCyan }
     }
     foreach ($stg in $roles) {
       $s = Select-StageModel $stg
@@ -3710,8 +3813,10 @@ if ($Explain) {
     }
   }
   if ($planErrors) { Write-Host "`n$planErrors chain member(s) name a model your plan doesn't include: the relay skips them; fix the Relay: lines or subscriptions.json." -ForegroundColor Red }
-  Write-Host "`nFirst round shown. In fix rounds a tester (and the $($script:judgeRole)) may step a model down after a small fix;" -ForegroundColor DarkGray
-  Write-Host 'a tester that passed what was then failed is escalated. Quota and budget are checked again when each stage starts.' -ForegroundColor DarkGray
+  $chkR = @($script:teamRoles | Where-Object { Role-Has $_.role 'stepDown' } | ForEach-Object { $_.role }) -join ', '
+  $escR = @($script:teamRoles | Where-Object { Role-Has $_.role 'escalateOnMiss' } | ForEach-Object { $_.role }) -join ', '
+  Write-Host "`nFirst round shown.$(if ($chkR) { " In fix rounds $chkR may step a model down after a small fix." })" -ForegroundColor DarkGray
+  Write-Host "$(if ($escR) { "A $escR stage that passed what the $($script:judgeRole) then failed is escalated. " })Quota and budget are checked again when each stage starts." -ForegroundColor DarkGray
   exit 0
 }
 # A run of a few hours must not stall because the PC went to sleep (D-034; overnight runs always did this).
@@ -3806,31 +3911,42 @@ function Profile-List {
 # lifting (classify the project once, split it into one-kind tasks, label each); the relay turns labels into models.
 function Planner-Guide {
   $parts = @()
+  $labels = Team-SelectionLabels
   $pp = Get-ProjectProfile
   $types = Sel-Of 'projectTypes' $null
   $classified = $pp -and $pp.PSObject.Properties['projectType'] -and $pp.projectType
-  if (-not $classified -and $types) {
-    $list = @($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) ($($_.Value.use); usual kinds: $($_.Value.typical))" })
-    $keep = if ($pp) { "(it exists with your user's rules such as deny and fallback: keep them and add the fields below) " } else { '' }
-    $parts += "FIRST, as this project's .ai/relay-profile.json has no projectType yet $($keep): decide what kind of project it is and write that file (JSON) " +
-              "with projectType (one of: $($list -join '; ')), complexity (S, M or L), risk (low, medium or high: high = payments, " +
-              "accounts, personal data, legal claims or a live site at stake), default (the profile listed for that type: " +
-              "$((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name)=$($_.Value.profile)" })) -join ', ')), " +
-              "budget {runCapUsd: $((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) $($_.Value.budget)" })) -join ', ')} " +
-              "and why (one line). Commit it with your other files."
-  } elseif ($classified) {
-    $parts += "This project is a $($pp.projectType) (complexity $($pp.complexity), risk $($pp.risk)) per .ai/relay-profile.json; keep that file unless the project clearly changed."
-  }
-  $kinds = Sel-Of 'kinds' $null
-  if ($kinds) {
-    $kl = @($kinds.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) = $($_.Value.use)" })
-    $parts += "Split the work into small tasks that each have ONE kind of work, and put assets (images, icons) in tasks of their own. " +
-              "In every task file write a line 'Labels: kind=<kind>, size=<S|M|L>, risk=<low|medium|high>'. Kinds: $($kl -join '; '). " +
-              "Size: S = a small change in a few files; M = one feature or page set; L = many files or a new subsystem (better split it). " +
-              "Risk as above, per task. The relay picks agents and models from these labels (Codex for assets, Antigravity for UI, Claude " +
-              "for copy, logic and review, cheaper models for simple checks), refines L and high-risk tasks first, and learns from results. " +
-              "Write a 'Relay:' line only to override that for a real reason, and give the reason in the task's Notes. " +
-              "Write acceptance criteria a tester can check one by one."
+  if ($labels) {
+    if (-not $classified -and $types) {
+      $list = @($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) ($($_.Value.use); usual kinds: $($_.Value.typical))" })
+      $keep = if ($pp) { "(it exists with your user's rules such as deny and fallback: keep them and add the fields below) " } else { '' }
+      $parts += "FIRST, as this project's .ai/relay-profile.json has no projectType yet $($keep): decide what kind of project it is and write that file (JSON) " +
+                "with projectType (one of: $($list -join '; ')), complexity (S, M or L), risk (low, medium or high: high = payments, " +
+                "accounts, personal data, legal claims or a live site at stake), default (the profile listed for that type: " +
+                "$((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name)=$($_.Value.profile)" })) -join ', ')), " +
+                "budget {runCapUsd: $((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) $($_.Value.budget)" })) -join ', ')} " +
+                "and why (one line). Commit it with your other files."
+    } elseif ($classified) {
+      $parts += "This project is a $($pp.projectType) (complexity $($pp.complexity), risk $($pp.risk)) per .ai/relay-profile.json; keep that file unless the project clearly changed."
+    }
+    $kinds = Sel-Of 'kinds' $null
+    if ($kinds) {
+      $kl = @($kinds.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) = $($_.Value.use)" })
+      $parts += "Split the work into small tasks that each have ONE kind of work, and put assets (images, icons) in tasks of their own. " +
+                "In every task file write a line 'Labels: kind=<kind>, size=<S|M|L>, risk=<low|medium|high>'. Kinds: $($kl -join '; '). " +
+                "Size: S = a small change in a few files; M = one feature or page set; L = many files or a new subsystem (better split it). " +
+                "Risk as above, per task. The relay picks agents and models from these labels (Codex for assets, Antigravity for UI, Claude " +
+                "for copy, logic and review, cheaper models for simple checks), refines L and high-risk tasks first, and learns from results. " +
+                "Write a 'Relay:' line only to override that for a real reason, and give the reason in the task's Notes. " +
+                "Write acceptance criteria that can be checked one by one."
+    }
+  } else {
+    # V11: no kind label here (selection.kinds is about code; an invented kind only gives "unknown kind" lines).
+    $parts += "Split the work into small tasks that each do one thing. In every task file write a line " +
+              "'Labels: size=<S|M|L>, risk=<low|medium|high>' (S = a small piece, M = one deliverable, L = many deliverables: better split it; " +
+              "high risk = money, legal claims, personal data or anything published under a real name) and acceptance criteria that a " +
+              "check role can verify one by one (a list a reader can tick off). The relay picks agents and models from each role's kind " +
+              "and from these labels, refines L and high-risk tasks first, and learns from results. " +
+              "Write a 'Relay:' line only to override that for a real reason, and give the reason in the task's Notes."
   }
   $t = Get-Tuning
   if ($t -and $t.whatWorked) {
@@ -3881,7 +3997,7 @@ function Read-QueueTask([string]$id) {
   $layers = Get-SelLayers $ti
   $shown = foreach ($st in $stages) {
     $tr = $script:teamRoles | Where-Object { $_.role -eq $st.Role } | Select-Object -First 1
-    $res = Resolve-Role $st.Role $layers @{ agent = [string]$st.Agent; effort = $(if ($tr -and $tr.effort -ne 'default') { [string]$tr.effort } else { '' }) } (Sel-Of 'agentModels' $null)
+    $res = Resolve-Role $st.Role $layers @{ agent = [string]$st.Agent; effort = $(if ($tr -and $tr.effort -ne 'default') { [string]$tr.effort } else { '' }) } (Sel-Of 'agentModels' $null) (Role-Keys $st.Role (Role-Kind $st.Role))
     "$($st.Role)=$((@($res.candidates | Where-Object { -not (Agent-Denied $_.agent) }) | ForEach-Object { Format-Cand $_ }) -join '|')"
   }
   return [ordered]@{ id = $id; title = $(if ($title) { $title } else { $id }); file = $file.Name
@@ -3909,7 +4025,7 @@ function Test-QueueApproval($task) {
 
 function Wait-QueueApproval($task) {
   # Keep the heartbeat alive and leave later tasks pending until there is a recorded approval.
-  $why = "$($task.id) needs reviewer approval. Record approval in its task file, then Resume. Stop ends this run."
+  $why = "$($task.id) needs $($script:judgeRole) approval. Record approval in its task file, then Resume. Stop ends this run."
   New-Item -ItemType File -Path $pauseFile -Force | Out-Null
   Write-Host "  PAUSED: $why" -ForegroundColor Magenta
   Write-Status 'paused' $null '' '' $why
@@ -3937,7 +4053,7 @@ function Run-Queue {
   if ($Tasks.Trim()) {
     $ids = @($Tasks -split '[,\s]+' | Where-Object { $_ })
   } else {
-    $planners = @($first | Where-Object { $_.Role -in @($script:teamRoles | Where-Object once | ForEach-Object { $_.role }) })
+    $planners = @($first | Where-Object { Role-Has $_.Role 'queuePlanner' })
     if (-not $planners) { throw "Queue mode needs a planning role (a 'once' role) in team '$Team', or -Tasks T-xxx,T-yyy." }
     if (Test-Path $qFile) { Remove-Item $qFile -Force }
     $loopRoles = ($loopStages | ForEach-Object { $_.Role }) -join ', '
@@ -4147,7 +4263,7 @@ if ($Queue -or $Tasks.Trim()) {
       exit 0
     }
     if (-not $Overnight -or ($MaxCycles -gt 0 -and $cycle -ge $MaxCycles) -or (Get-Date) -ge $script:untilAt) { break }
-    if (-not @($first | Where-Object { $_.Role -in @($script:teamRoles | Where-Object once | ForEach-Object { $_.role }) })) { break }   # no planner to plan more
+    if (-not @($first | Where-Object { Role-Has $_.Role 'queuePlanner' })) { break }   # no planner to plan more
   }
   Write-Host "`n== Queue finished ==" -ForegroundColor Cyan
   Write-Status 'finished'

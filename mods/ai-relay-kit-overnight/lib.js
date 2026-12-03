@@ -1,5 +1,5 @@
 // Shared helpers for the AI Relay Kit mods (ai-relay-kit = the panel, -launcher, -commands,
-// -handoff, -drawer, -overnight). Mods can't import across folders, so this file is copied into each of
+// -handoff, -drawer, -overnight, -terminals). Mods can't import across folders, so this file is copied into each of
 // them. EDIT ONLY mods/ai-relay-kit/lib.js, then run tools/sync-lib.ps1 (in the kit's repo).
 // Nothing here is tied to one machine: paths come from home() / appHome() at run time.
 
@@ -11,6 +11,7 @@ import { spaces, panes, agents, focused, keys, layout, readTextFile, exec, run, 
 export const MOD = {
   panel: "ai-relay-kit", launcher: "ai-relay-kit-launcher", commands: "ai-relay-kit-commands",
   handoff: "ai-relay-kit-handoff", drawer: "ai-relay-kit-drawer", overnight: "ai-relay-kit-overnight",
+  terminals: "ai-relay-kit-terminals",
 };
 export const ICONS = `mods/${MOD.panel}/icons`;
 // Shared-state keys (prefixed so they never meet another mod's).
@@ -60,7 +61,18 @@ export const relayIcon = () => (settings()?.dark === false ? `${ICONS}/relay-lig
 // Four calm, distinct hues, from the theme's terminal palette so they follow light and dark.
 export const ROLES = ["planner", "executor", "tester", "reviewer"];
 export const ROLE_COLOR = { planner: "ansi4", executor: "ansi6", tester: "ansi3", reviewer: "ansi5" };
-export const roleColor = (role, t = theme()) => t[ROLE_COLOR[role]] ?? t.muted;
+// D-040: other teams' roles take their KIND's colour (plan / build / check / judge = the coding roles' colours).
+export const KIND_COLOR = { plan: "ansi4", build: "ansi6", check: "ansi3", judge: "ansi5" };
+export const roleColor = (role, t = theme(), kind = "") => t[ROLE_COLOR[role] ?? KIND_COLOR[kind]] ?? t.muted;
+// A role's kind as ai-relay.ps1's Infer-RoleKind: explicit kind, judge flag, once flag, then the coding names.
+export const KINDS = ["plan", "build", "check", "judge"];
+export function inferKind(r) {
+  const k = String(r?.kind ?? "").trim().toLowerCase();
+  if (k) return k;
+  if (r?.judge) return "judge";
+  if (r?.once) return "plan";
+  return { planner: "plan", executor: "build", tester: "check", reviewer: "judge" }[String(r?.role ?? "").toLowerCase()] ?? "";
+}
 
 // Reads programs.json once per copy so a changed `run` there is used here too.
 export async function loadRuns(appHome) {
@@ -120,9 +132,15 @@ export function keyLabel(stroke) {
   const mac = win()?.platform === "macos";
   return stroke.split("-").map((p) => (p.length === 1 ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1))).join(mac ? "" : "+");
 }
+// Terminal IDs. A remote terminal's address carries its machine ("box/t1k6"); a relay's status.json holds the
+// bare ID of its own machine, so qualify it before showing or copying it here.
+export const machineOf = (address) => { const i = String(address ?? "").indexOf("/"); return i > 0 ? String(address).slice(0, i) : null; };
+export const qualifyId = (machine, id) => (machine && id && !String(id).includes("/") ? `${machine}/${id}` : String(id ?? ""));
+// Ctrl+Alt+T: every live terminal with its ID (the terminals mod; works in any layout).
+export function openTerminals() { run("mod.open", { name: MOD.terminals }); }
 export const KEYS = {
   claude: "ctrl-alt-1", codex: "ctrl-alt-2", antigravity: "ctrl-alt-3",
-  relay: "ctrl-alt-r", handoff: "ctrl-alt-h", panel: "ctrl-alt-p", commands: "ctrl-alt-a",
+  relay: "ctrl-alt-r", handoff: "ctrl-alt-h", panel: "ctrl-alt-p", commands: "ctrl-alt-a", terminals: "ctrl-alt-t",
 };
 export const tip = (text, k) => { const l = k ? keyLabel(KEYS[k] ?? k) : ""; return l ? `${text}  (${l})` : text; };
 

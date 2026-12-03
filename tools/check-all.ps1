@@ -12,7 +12,9 @@ function Rel([string]$p) { return $p.Substring($root.Length + 1) }
 Write-Host '== JavaScript (node --check)'
 if (Get-Command node -ErrorAction SilentlyContinue) {
   Get-ChildItem (Join-Path $root 'mods') -Recurse -Filter *.js | Where-Object { $_.Name -notlike '*.d.ts' } | ForEach-Object {
-    $out = & node --check $_.FullName 2>&1
+    # The mods are ES modules: on Node 22 'node --check file.js' passes a module file even with a syntax error, so
+    # each file goes to node as a module on stdin.
+    $out = cmd /c "node --input-type=module --check < `"$($_.FullName)`" 2>&1"
     if ($LASTEXITCODE -eq 0) { Ok (Rel $_.FullName) } else { Bad "$(Rel $_.FullName): $out" }
   }
 } else { Write-Host '  SKIP node not found' -ForegroundColor Yellow }

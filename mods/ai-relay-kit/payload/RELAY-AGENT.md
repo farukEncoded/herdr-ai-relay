@@ -6,10 +6,13 @@ You may also take one or more roles yourself ("me"): the relay then sends that s
 
 ## 1. Read, don't change
 - `~/.agents/protocol/relay-defaults.json`: the user's defaults (team, teams, maxRounds, askEachRound, timeoutMin,
-  effort, model). Show these as the defaults. A team = roles in order, each with job, agent, effort; `once` = first
-  pass only; `judge` = approves or asks for changes (default: the last role). "coding" (planner, executor, tester,
-  reviewer) is built in. If the user wants a new team, write it into "teams" there (ask them to confirm the roles,
-  order, jobs and judge first).
+  effort, model). Show these as the defaults. A team = roles in order, each with job, agent, effort and a `kind`
+  (`plan` | `build` | `check` | `judge`); `once` = first pass only; `judge` = approves or asks for changes (default: the
+  last role). The kind decides the behaviour (effort floor, PASS/FAIL, escalation, free models, trials, step-down,
+  skip-when-done, refiner, commit nudge, exploration, planner guide, queue planning); a role may override a cell with
+  `caps`. When a kind is missing it is inferred from `once`/`judge` and the names planner, executor, tester, reviewer.
+  "coding" (planner, executor, tester, reviewer) is built in. If the user wants a new team, write it into "teams" there
+  (ask them to confirm the roles, order, jobs, each role's kind and the judge first). See docs/teams.md.
 - The project root (the folder with `.ai/`; usually your working folder) and the `## Next` list in `.ai/STATE.md`.
 - `$env:HC_TERMINAL_ID` (your Herdr terminal, e.g. `t40`). Empty = you are not inside Herdr, so "me" is not possible;
   say so if the user picks it.
@@ -26,7 +29,7 @@ Relay setup for <project>   (reply "ok" for all defaults, or change any line, e.
              each: claude | codex | antigravity | opencode | me (this <your agent> session; not for OpenCode)
 4 Fix rounds: 3, ask before each: yes
 5 Effort:    recommended (each role's own effort; coding: planner high, executor high, tester medium, reviewer high)
-             or: agent default | custom e.g. planner=xhigh,tester=low   (the executor is always high or above)
+             or: agent default | custom e.g. planner=xhigh,tester=low   (build roles always run high or above)
 6 Models:    smart selection (each task's Relay: line, then .ai/relay-profile.json, then relay-defaults.json
              "selection": Claude planner/reviewer Opus 5.5, executor/tester Sonnet 5.5; OpenCode: the relay's picker)
              or a profile: <names from selection.profiles, e.g. content-site, full-app, release>
@@ -68,7 +71,7 @@ relay before the user answered.
 - Plan quota is handled by the relay itself (relay-defaults.json `fallback`, D-027): a limit that resets within
   `waitMinutes` is waited out; otherwise Antigravity switches model inside its session (Gemini -> its Claude models),
   and a Claude or Codex stage is handed to another agent. Near a limit the tester (and the reviewer in fix rounds)
-  starts one effort step lower; the executor never does. Don't promise the user anything beyond that.
+  starts one effort step lower; build roles (the executor) never do. Don't promise the user anything beyond that.
 - OpenCode (D-028) runs OpenRouter models: free ones first where relay-defaults.json `opencode.freeModelProjects`
   allows, paid ones within the key's budget. Its cost is measured exactly; `tools/model-report.ps1` shows how every
   agent and model does (usage/model-report.html). OpenCode can't be a "me" role. Its stages show their state in Herdr

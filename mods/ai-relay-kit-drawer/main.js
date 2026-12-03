@@ -10,7 +10,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { spaces, theme, run, placement, readTextFile, checking, nextCommand, panes } from "herdr";
 import {
   RELAY_ICON, relayIcon, AGENTS, agentIcon, icon, iconButton, roleColor, pill, relayLine, spaceDir, findRoot, join,
-  parseRelay, baseName, relayControl, focusPanel, withControls,
+  parseRelay, baseName, relayControl, focusPanel, withControls, qualifyId,
 } from "./lib.js";
 
 export default class AiRelay extends View {
@@ -102,7 +102,8 @@ export default class AiRelay extends View {
           : ctl("stop", "stop", "Stop relay (after this stage)", () => relayControl(r.root, "stop", r.machine), true)));
     return h_flex().id(`relay-${i}`).items_center().cursor_pointer().rounded(8)
       .hover((s) => s.bg(t.hover))
-      .tooltip(r.goal ? `Goal: ${r.goal}` : "Go to this stage's tab")
+      .tooltip([r.goal ? `Goal: ${r.goal}` : "Go to this stage's tab", r.terminal ? `Stage terminal: ${qualifyId(r.machine, r.terminal)}` : "",
+        r.relayTerminal ? `Relay terminal: ${qualifyId(r.machine, r.relayTerminal)}` : ""].filter(Boolean).join("\n"))
       .on_click(() => {
         if (r.terminal && panes().some((p) => p.terminal === r.terminal)) run("pane.focus", { terminal: r.terminal });
         else if (r.space) run("space.select", { id: r.space });

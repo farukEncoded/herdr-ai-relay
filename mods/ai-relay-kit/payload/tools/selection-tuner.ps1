@@ -63,6 +63,23 @@ function Is-Cheaper($b, $a) {
   return ($ib -ge 0 -and $ia -ge 0 -and $ib -gt $ia)
 }
 
+# ---------- role kinds (D-040): behaviour and evidence are keyed on the role's KIND, not its name ----------
+# plan->planner, build->executor, check->tester, judge->reviewer (the legacy coding keys the chains use).
+# Infer-RoleKind and Legacy-KindKey come from relay-select.ps1 (pure; one definition only, V9).
+. (Join-Path (Split-Path $PSScriptRoot -Parent) 'relay-select.ps1')
+# The key a row is grouped under: its role kind's legacy key (from roleKinds / roleKind, else inferred from the name),
+# so a video qc and a coding tester share check-kind evidence. Old rows without those fields still work; the refiner
+# (no kind) keeps its own name.
+function Role-KindKey($row) {
+  $kind = ''
+  if ($row.roleKinds -and $row.roleKinds.PSObject.Properties[[string]$row.role]) { $kind = [string]$row.roleKinds.([string]$row.role) }
+  elseif ($row.roleKind) { $kind = [string]$row.roleKind }
+  else { $kind = Infer-RoleKind ([string]$row.role) }
+  $lk = Legacy-KindKey $kind
+  if ($lk) { return $lk }
+  return [string]$row.role
+}
+
 # Scores per kind|role|agent:model.
 function Get-Units($rows, $misses) {
   $verdictOf = @{}
@@ -72,8 +89,9 @@ function Get-Units($rows, $misses) {
   $u = @{}
   foreach ($r in $rows) {
     if (-not $r.kind -or -not $r.role -or $r.state -eq 'not needed' -or -not $r.agent) { continue }
-    $key = "$($r.kind)|$($r.role)|$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"
-    if (-not $u.ContainsKey($key)) { $u[$key] = @{ kind = [string]$r.kind; role = [string]$r.role; cand = "$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"; n = 0; ok = 0; stalls = 0; misses = 0; cost = 0.0; costN = 0; minutes = 0.0 } }
+    $roleKey = Role-KindKey $r
+    $key = "$($r.kind)|$roleKey|$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"
+    if (-not $u.ContainsKey($key)) { $u[$key] = @{ kind = [string]$r.kind; role = $roleKey; cand = "$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"; n = 0; ok = 0; stalls = 0; misses = 0; cost = 0.0; costN = 0; minutes = 0.0 } }
     $x = $u[$key]; $x.n++
     $stalled = [bool]$r.stalled -or $r.state -eq 'skipped'
     $miss = $missed.ContainsKey("$($r.relay)|$($r.task)|$($r.n)") -or $missed.ContainsKey("$($r.project)|$($r.task)|$($r.n)")
@@ -101,7 +119,7 @@ function Get-Decisions($units, $kinds, $overlay, $cfg) {
   $changes = @(); $proposals = @()
   foreach ($kp in @($kinds.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') })) {
     $kind = $kp.Name
-    foreach ($role in @('executor', 'tester', 'reviewer', 'refiner')) {
+    foreach ($role in @($kp.Value.PSObject.Properties.Name | Where-Object { $_ -ne 'use' -and -not $_.StartsWith('_') })) {   # every chain key (V8)
       $base = if ($kp.Value.PSObject.Properties[$role]) { [string]$kp.Value.$role } else { '' }
       if (-not $base) { continue }
       $cur = $base
@@ -118,7 +136,7 @@ function Get-Decisions($units, $kinds, $overlay, $cfg) {
           $why += "demote $(Item-Key $i): $($s.stalls) stall(s) and $($s.misses) miss(es) in $($s.n) $kind $role stages"
         }
       }
-      if ($role -ne 'reviewer') {
+      if ($role -ne (Legacy-KindKey 'judge')) {
         # cheaper: a cheaper model of the same agent (in the chain, or tried by exploration) that scored at least as well
         $seen = @($units.Values | Where-Object { $_.kind -eq $kind -and $_.role -eq $role -and $_.n -ge $min })
         foreach ($s in $seen) {
@@ -167,7 +185,7 @@ function Get-Decisions($units, $kinds, $overlay, $cfg) {
 # One line per kind about what built it best, for the planner's prompt.
 function Get-WhatWorked($units, [int]$min) {
   $out = @()
-  foreach ($g in @($units.Values | Where-Object { $_.role -eq 'executor' -and $_.n -ge [math]::Max(2, [int]($min / 2)) } | Group-Object kind | Sort-Object { -(($_.Group | ForEach-Object { $_.n }) | Measure-Object -Sum).Sum })) {
+  foreach ($g in @($units.Values | Where-Object { $_.role -eq (Legacy-KindKey 'build') -and $_.n -ge [math]::Max(2, [int]($min / 2)) } | Group-Object kind | Sort-Object { -(($_.Group | ForEach-Object { $_.n }) | Measure-Object -Sum).Sum })) {
     $best = @($g.Group | Sort-Object -Property @{ Expression = 'rate'; Descending = $true }, @{ Expression = 'n'; Descending = $true } | Select-Object -First 2)
     $out += "$($g.Name) tasks: " + (($best | ForEach-Object { "$($_.cand) approved $($_.ok) of $($_.n)" }) -join ', ')
   }

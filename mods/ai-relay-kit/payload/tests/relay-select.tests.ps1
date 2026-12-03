@@ -19,7 +19,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-r
 $want = @('Quote-Arg', 'Invoke-Native', 'Model-Args', 'Sel-Of', 'Get-ProjectProfile', 'Sel-Budget', 'Find-RunTask', 'Get-SelLayers',
           'Candidate-Fits', 'Get-Demoted', 'Select-StageModel', 'OR-BudgetReason', 'Read-QueueTask', 'Read-SwitchFile', 'Pick-Replacement',
           'Get-Tuning', 'Pool-Headroom', 'Planner-Guide', 'Profile-List', 'Model-ValueText', 'Read-Json', 'Test-SkipPermissions',
-          'Agent-Denied', 'Model-OnPlan', 'Plan-Of', 'Plan-Name', 'Get-Subscriptions', 'Agy-Group', 'Agy-GroupName')
+          'Agent-Denied', 'Role-Kind', 'Role-Has', 'Role-MayFree', 'Team-SelectionLabels', 'Team-Labels', 'Default-Of',
+          'Model-OnPlan', 'Plan-Of', 'Plan-Name', 'Get-Subscriptions', 'Agy-Group', 'Agy-GroupName')
 foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($f.Name -in $want) { . ([scriptblock]::Create($f.Extent.Text)) }
 }

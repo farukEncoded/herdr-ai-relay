@@ -58,7 +58,11 @@ files do not count: they live outside the project.
    between LOG and git history; don't write it into LOG (that would need a second commit).
 
 ## 4. Role contracts
-- **Planner**: writes or updates `.ai/tasks/T-xxx.md` (goal, approach, files, acceptance criteria). No production code.
+The contracts are by role **kind** — plan, build, check or judge — and the coding names below are just examples. A team
+may name its roles anything (a video team: producer/cutter/editor/qc/director); the behaviour follows the kind, which the
+relay infers from `once`/`judge` and the legacy names when a team entry doesn't state it. Anything not tied to a kind is
+whatever the user asks.
+- **Planner** (kind plan): writes or updates `.ai/tasks/T-xxx.md` (goal, approach, files, acceptance criteria). No production code.
 - **Executor**: implements a task file. Doesn't change its acceptance criteria. Records deviations in the task's `Notes`.
 - **Tester**: tests against the acceptance criteria, using the task file, not the executor's reasoning. Writes tests
   and fills in `Test report`. Reports bugs back instead of fixing production code, unless the user says otherwise.

@@ -1,5 +1,5 @@
 {
-  "_help": "Your relay defaults, used by the 'relay' command, the Herdr 'Start AI relay' dialog and agents' 'relay' setup. Anything you choose when starting a relay overrides these. team: which team runs by default. teams: roles in order; each role has a job, a default agent (claude | codex | antigravity) and effort (low | medium | high | xhigh | max | default); once = first pass only; judge = approves or asks for changes (default: the last role). strengths: what each agent is good at; queue mode picks each task's agents from these. effort: 'recommended' (each role's own effort), 'none' (agent defaults) or 'role=level,...'. model: 'default' or 'role=name,...'. The executor always runs at high effort or above. codexApproveForMe: Codex stages start with --approve-for-me (no repeated git approval prompts). codexWindowsSandbox: the Windows sandbox Codex stages run in (-c windows.sandbox=<value>; default 'mxc'; 'none' = leave it to your Codex config). overnight: settings for unattended -Overnight runs (see its own _help). To add a team, copy _exampleTeam into teams under a name of your own (e.g. \"docs\").",
+  "_help": "Your relay defaults, used by the 'relay' command, the Herdr 'Start AI relay' dialog and agents' 'relay' setup. Anything you choose when starting a relay overrides these. team: which team runs by default. teams: roles in order; each role has a job, a default agent (claude | codex | antigravity) and effort (low | medium | high | xhigh | max | default); kind = what the role does: plan | build | check | judge (behaviour is keyed on it, see roleKinds; guessed from the coding names when left out); once = first pass only; judge = approves or asks for changes (default: the last role). strengths: what each agent is good at; queue mode picks each task's agents from these. effort: 'recommended' (each role's own effort), 'none' (agent defaults) or 'role=level,...'. model: 'default' or 'role=name,...'. Build roles (the executor) always run at high effort or above. codexApproveForMe: Codex stages start with --approve-for-me (no repeated git approval prompts). codexWindowsSandbox: the Windows sandbox Codex stages run in (-c windows.sandbox=<value>; default 'mxc'; 'none' = leave it to your Codex config). overnight: settings for unattended -Overnight runs (see its own _help). To add a team, copy _exampleTeam into teams under a name of your own (e.g. \"docs\").",
   "team": "coding",
   "teams": {
     "coding": [
@@ -14,13 +14,22 @@
     ]
   },
   "_exampleTeam": [
-    { "role": "outliner", "agent": "claude", "effort": "high", "once": true,
+    { "role": "outliner", "kind": "plan",  "agent": "claude", "effort": "high", "once": true,
       "job": "Outline the document in .ai/tasks/T-xxx.md: sections, audience, sources. No final text." },
-    { "role": "writer",   "agent": "codex",  "effort": "high",
+    { "role": "writer",   "kind": "build", "agent": "codex",  "effort": "high",
       "job": "Write the document from the outline. Keep to the outline's sections." },
-    { "role": "editor",   "agent": "claude", "effort": "high", "judge": true,
+    { "role": "editor",   "kind": "judge", "agent": "claude", "effort": "high", "judge": true,
       "job": "Check the text for accuracy and clarity; list what must change in the task file's Review." }
   ],
+  "roleKinds": {
+    "_help": "D-040. What each role kind (plan, build, check, judge) does; behaviour is keyed on kind, never on the role name. A team role may override any single cell with \"caps\": {...} on the role (e.g. a video qc with \"freeModels\": false, \"trials\": false). legacyKey is the coding name that stands for the kind, used as the middle lookup key. Optional: the same table is built into the relay (relay-select.ps1); delete this block and nothing changes. Every kind may take free OpenRouter models (freeModels) when the project allows them (opencode.freeModelProjects); a judge never does right after a free check.",
+    "plan":  { "legacyKey": "planner",  "planGuide": true, "queuePlanner": true, "freeModels": true },
+    "build": { "legacyKey": "executor", "effortFloor": "high", "skipWhenDone": true, "refinerBefore": true,
+               "commitNudge": true, "explore": true, "freeModels": true },
+    "check": { "legacyKey": "tester", "lowerEffort": { "floor": "low" }, "passFail": true, "escalateOnMiss": true,
+               "freeModels": true, "basicModels": true, "trials": true, "stepDown": true, "explore": true },
+    "judge": { "legacyKey": "reviewer", "lowerEffort": { "floor": "medium", "fixRoundsOnly": true }, "stepDown": true, "freeModels": true }
+  },
   "strengths": {
     "claude": "planning, architecture, code review, tricky logic, writing",
     "codex": "static assets (images, icons, illustrations via image generation), scripts, tests",

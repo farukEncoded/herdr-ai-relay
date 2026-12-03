@@ -8,7 +8,7 @@ import { theme, run, closeOverlay, props, readTextFile, appHome, home, checking 
 import {
   AGENTS, AGENT_KEYS, RELAY_ICON, relayIcon, agentIcon, icon, keyLabel, KEYS, activeSpace, spaceDir, findRoot, join, parseRelay,
   continueWith, setupProtocol, getReview, relayControl, openHandoff, loadRuns, baseName, samePath,
-  MOD, openLauncher, focusPanel, onWindows,
+  MOD, openLauncher, focusPanel, onWindows, openTerminals,
 } from "./lib.js";
 
 export default class AiCommands extends View {
@@ -54,6 +54,7 @@ export default class AiCommands extends View {
       { id: "state", title: "AI: Open project state", pic: icon("list", 15), act: () => openHandoff(f, "STATE", sp) },
       { id: "decisions", title: "AI: Open decisions", pic: icon("history", 15), act: () => openHandoff(f, "DECISIONS", sp) },
       { id: "panel", title: "AI: Focus project panel", pic: icon("activity", 15), key: KEYS.panel, act: () => focusPanel() },
+      { id: "terminals", title: "AI: Terminals and their IDs", pic: icon("command", 15), key: KEYS.terminals, act: () => openTerminals() },
     );
     if (onWindows()) list.push({ id: "kit-setup", title: "AI: Set up AI relay (install, update, remove)", pic: icon("sparkles", 15),
       act: () => { focusPanel(); run(`${MOD.panel}.setup`); } });

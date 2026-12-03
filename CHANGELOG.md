@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0 (2026-12-03)
+
+**Any team gets every relay feature.** Behaviour is keyed on what a role does, not what it is called.
+- **Role kinds.** Every team role has a kind: `plan`, `build`, `check` or `judge` (guessed from the coding names, `once`
+  and `judge` when left out). A video team (producer, cutter, editor, qc, director) or a marketing team now gets the
+  effort floor, PASS/FAIL, escalation, step-down, skip-when-done, the refiner, the commit nudge and exploration that
+  only the coding names got before. Per-role `caps` turn single features off or on (e.g. a qc that must not use free
+  models). See `docs/teams.md`.
+- **Two build roles work.** When a cutter commits, the editor after it still runs (skip-when-done is decided once
+  per pass).
+- **Clear errors.** A misspelled `kind` stops the start with the team and role named; an unknown cap name warns.
+- **Panel and Start dialog know kinds.** Build roles of any team show and keep the high-or-above effort; roles take
+  their kind's colour; the queue shows each task's build agents. Non-coding planners are asked only for task size
+  and risk.
+
+**Terminal IDs where you need them.** The ID `hc` uses (e.g. `t1k6`) was only in tooltips.
+- **Ctrl+Alt+T: Terminals.** Every live terminal by space and tab, with its ID, agent and folder, and the relay
+  project, role and stage that owns it. Type to filter, Enter goes to it (a terminal with no tab here opens as a
+  peek), *copy* copies the ID. It is a mod of its own (`ai-relay-kit-terminals`), so it works in any layout; also
+  in the AI commands list. Copy the new folder and add the new key from `keys.json` to yours.
+- **Panel and pill.** Each stage row and the relay header show the terminal ID as a chip (click copies it); the
+  pill's tooltip names the stage and relay terminals. A remote project's IDs carry its machine (`box/t1k6`).
+- **check-all** now really syntax-checks the mods: on Node 22 `node --check` passed ES-module files even with
+  syntax errors, so each file is now checked as a module.
+- **Fix:** a run without fix rounds (`-MaxRounds 0`) no longer stops at the start because a `-Model` doesn't fit
+  an agent that only the fix loop would use.
+- **Setup**: the kit version is 0.5.0. Your relay-defaults.json is kept; your own teams' roles get a guessed kind,
+  so add `kind` where the guess is wrong (`docs/teams.md`).
+
 ## 0.4.1 (2026-12-03)
 
 **The relay knows your plans, waits less, and never loses or mixes up work.** Four rounds of fixes from real

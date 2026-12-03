@@ -36,7 +36,7 @@ $env:AI_RELAY_KIT_FAKE_TASKS = Join-Path $fake 'fake-tasks'
   # Setup then runs from there, exactly as the panel runs it.
   New-Item -ItemType Directory -Path (Join-Path $herdr 'mods') -Force | Out-Null
   Copy-Item -Path (Join-Path $kitMods '*') -Destination (Join-Path $herdr 'mods') -Recurse -Force
-  $want = @('ai-relay-kit', 'ai-relay-kit-launcher', 'ai-relay-kit-commands', 'ai-relay-kit-handoff', 'ai-relay-kit-drawer', 'ai-relay-kit-overnight')
+  $want = @('ai-relay-kit', 'ai-relay-kit-launcher', 'ai-relay-kit-commands', 'ai-relay-kit-handoff', 'ai-relay-kit-drawer', 'ai-relay-kit-overnight', 'ai-relay-kit-terminals')
   foreach ($m in $want) { Check "mod added: $m (main.js, mod.json, lib.js)" ((Test-Path (Join-Path $herdr "mods\$m\main.js")) -and (Test-Path (Join-Path $herdr "mods\$m\mod.json")) -and (Test-Path (Join-Path $herdr "mods\$m\lib.js"))) }
   Check 'no extra mod folders' (@(Get-ChildItem (Join-Path $herdr 'mods') -Directory).Count -eq $want.Count)
   Check 'relay icon for programs.json is there' (Test-Path (Join-Path $herdr 'mods\ai-relay-kit\icons\relay.svg'))

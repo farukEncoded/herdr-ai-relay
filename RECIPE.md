@@ -37,6 +37,11 @@ and it measures every model so you can see which ones are worth it.
   Agent default / Custom per role; executor only High/XHigh/Max), Model (Agent default / Custom), a summary line,
   an estimate line from your past stages (minutes, plan use, OpenRouter cost, per fix round), Cancel / Start relay.
 - **AI commands** popup (520 wide, top): filter input, rows with icon, "AI: …" title and key.
+- **Terminals** popup (`ai-relay-kit-terminals`, 760 wide, top): filter input and a count; every live terminal,
+  grouped by machine and space in Herdr's order. Row: status dot, the ID in the mono font, tab · agent, the relay
+  that owns it ("project · tester (stage 3)", accent while live, "· ended" after) and a *copy* button. Up/Down,
+  PgUp/PgDn, Enter goes to it (a terminal with no tab in this window opens as a peek). The panel's stage rows and
+  relay header show the ID as a chip (click copies it); a remote project's IDs carry its machine (`box/t1k6`).
 - **Handoff viewer** pane: tabs Handoff · State · T-xxx · Decisions, the file as markdown.
 - **Drawer** (optional floating block): relay icon, stage number and pulsing dot; slides out the stage line
   with Pause/Stop.
@@ -46,7 +51,9 @@ and it measures every model so you can see which ones are worth it.
 - Panel follows the focused space: finds the nearest folder upward with `.ai/STATE.md`, watches `.ai/`, and
   re-reads every 10 s. A relay is live while `.ai/relay/status.json` has a heartbeat under 60 s old.
 - Keys (in `keys.json`): Ctrl+Alt+R launcher, Ctrl+Alt+A commands, Ctrl+Alt+P focuses the panel (then 1/2/3,
-  R, H, V, A, Esc), Ctrl+Alt+H handoff viewer.
+  R, H, V, A, Esc), Ctrl+Alt+H handoff viewer, Ctrl+Alt+T terminals and their IDs
+  (`mod.open:ai-relay-kit-terminals`, a popup mod of its own, so it works in any layout; Herdr's own picker shows
+  no IDs and is not edited).
 - Setup: on start the panel runs `setup.ps1 -Action detect`; if the kit isn't installed it shows setup.
   Each button runs one action, then detects again. Nothing happens without a click.
 - Start relay opens tab "AI Relay" running `powershell -File ~/.agents/protocol/ai-relay.ps1 -Folder … -Goal …
@@ -68,11 +75,12 @@ and it measures every model so you can see which ones are worth it.
 ## Built from
 
 - Mods: `ai-relay-kit` (main.js, setup.js, lib.js, icons/, payload/), `ai-relay-kit-launcher`,
-  `ai-relay-kit-commands`, `ai-relay-kit-handoff`, `ai-relay-kit-drawer`, `ai-relay-kit-overnight`; each has a
-  copy of lib.js.
-- `herdr`: spaces, panes, agents, focused, keys, layout, theme, settings, window, shared/setShared, readTextFile,
-  watchFolder, exec, run (`tab.new`, `space.new`, `pane.split`, `pane.focus`, `mod.open`, `layout.show`,
-  `layout.resize`), openOverlay via `mod.open`, closeOverlay, pickFolder, nextCommand, home, appHome, checking.
+  `ai-relay-kit-commands`, `ai-relay-kit-handoff`, `ai-relay-kit-drawer`, `ai-relay-kit-overnight`,
+  `ai-relay-kit-terminals`; each has a copy of lib.js.
+- `herdr`: spaces, panes, terminals, agents, focused, keys, layout, theme, settings, window, shared/setShared,
+  readTextFile, watchFolder, exec, run (`tab.new`, `space.new`, `pane.split`, `pane.focus`, `terminal.peek`,
+  `mod.open`, `layout.show`, `layout.resize`), openOverlay via `mod.open`, closeOverlay, pickFolder, nextCommand,
+  home, appHome, checking.
 - Programs: `powershell` (setup.ps1, ai-relay.ps1, tools/model-report.ps1), `hc send` (review request), `cmd` (control files),
   `rundll32 url.dll,FileProtocolHandler` (open an install page).
 - Setup's install links (official pages, checked 2026-11-24): Claude Code `https://code.claude.com/docs/en/setup`,
@@ -96,8 +104,8 @@ and it measures every model so you can see which ones are worth it.
 
 ## Done when
 
-- `herdr-app check` passes for all six mods; `tests/check-setup-render.ps1` passes.
-- `tests/test-setup.ps1` passes (the six mods copied into a temp Herdr home; install, protocol ×3, PATH,
+- `herdr-app check` passes for all seven mods; `tests/check-setup-render.ps1` passes.
+- `tests/test-setup.ps1` passes (the seven mods copied into a temp Herdr home; install, protocol ×3, PATH,
   programs, remove against a temp user home). `tools/check-all.ps1` runs everything.
 - In Herdr: the panel shows setup on a machine without `~/.agents/protocol/.ai-relay-kit.json`, every step
   turns to a green pill after its click, and Ctrl+Alt+R starts a relay that opens an "AI Relay" tab.

@@ -83,6 +83,8 @@ Labels: kind=ui, size=M, risk=low
 
 So with `Relay: tester=claude` in the task and `-Model tester=sonnet` for the run, the tester runs `claude:sonnet`. When no level names a model, the agent gets `selection.agentModels` (Claude: planner Opus, executor Sonnet, tester Sonnet, reviewer Opus). Agents not listed there use their own default model.
 
+**Role keys (D-040).** Every role-keyed setting — the kind matrix chains, `profiles`, `agentModels`, `typicalTokens`, `stepDown.roles`, `explore.roles`, `escalate`, `fallback.lowerEffortRoles`, `commitNudgeRoles`, and a task's `Relay:` line — is looked up for the role **name**, then its kind's legacy key (`plan` = planner, `build` = executor, `check` = tester, `judge` = reviewer), then `*`. Within a layer the name beats the legacy key, which beats `*`; a more specific layer's legacy key beats a less specific layer's name. So a video `editor` (kind build) inherits the executor chains until someone gives it its own; the refiner is not a team role and never falls back to the planner (`Role-Keys` returns only `refiner`, `*`).
+
 ## 2. Spec syntax
 
 ```

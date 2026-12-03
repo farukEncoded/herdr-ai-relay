@@ -9,29 +9,34 @@ import { spaces, theme, run, closeOverlay, props, pickFolder, readTextFile, appH
 import {
   AGENTS, AGENT_KEYS, ROLES, RELAY_ICON, relayIcon, relayPs1, agentIcon, icon, pill, roleColor, activeSpace, spaceDir, spaceHolds, findRoot,
   join, baseName, samePath, parseRelay, choiceFor, rememberChoice, isWin, parseJson, relayDefaultsPath, focusPanel, MOD, modelStatsPath,
+  inferKind,
 } from "./lib.js";
 
-// Teams: roles in order, each with its default agent and effort; once = first pass only; judge = approves or
-// asks for changes (default: the last role). "coding" is built in (same as ai-relay.ps1's); relay-defaults.json
-// "teams" adds or overrides teams.
+// Teams: roles in order, each with its default agent, effort and kind (plan / build / check / judge, D-040);
+// once = first pass only; judge = approves or asks for changes (default: the last role). "coding" is built in
+// (same as ai-relay.ps1's); relay-defaults.json "teams" adds or overrides teams.
 const CODING = [
-  { role: "planner", agent: "claude", effort: "high", once: true },
-  { role: "executor", agent: "antigravity", effort: "high" },
-  { role: "tester", agent: "codex", effort: "medium" },
-  { role: "reviewer", agent: "claude", effort: "high", judge: true },
+  { role: "planner", agent: "claude", effort: "high", once: true, kind: "plan" },
+  { role: "executor", agent: "antigravity", effort: "high", kind: "build" },
+  { role: "tester", agent: "codex", effort: "medium", kind: "check" },
+  { role: "reviewer", agent: "claude", effort: "high", judge: true, kind: "judge" },
 ];
 const PREFILL = "continue with the Next list in .ai/STATE.md";
 function normTeam(list) {
-  const t = (Array.isArray(list) ? list : []).filter((r) => r && r.role).map((r) => ({
-    role: String(r.role).toLowerCase(), agent: AGENTS[r.agent] ? r.agent : "claude",
-    effort: r.effort ?? "default", once: Boolean(r.once), judge: Boolean(r.judge), job: r.job ?? "" }));
-  if (t.length && !t.some((r) => r.judge)) t[t.length - 1].judge = true;
+  // Same rules as ai-relay.ps1 Get-Team: kind inferred (explicit, judge, once, coding names); kind plan defaults
+  // once to true; kind judge judges; no judge = the last role judges.
+  const t = (Array.isArray(list) ? list : []).filter((r) => r && r.role).map((r) => {
+    const kind = inferKind(r);
+    return { role: String(r.role).toLowerCase(), agent: AGENTS[r.agent] ? r.agent : "claude", effort: r.effort ?? "default",
+      once: "once" in r ? Boolean(r.once) : kind === "plan", judge: Boolean(r.judge) || kind === "judge", job: r.job ?? "", kind };
+  });
+  if (t.length && !t.some((r) => r.judge)) { const last = t[t.length - 1]; last.judge = true; if (!last.kind) last.kind = "judge"; }
   return t;
 }
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const LEVELS = ["low", "medium", "high", "xhigh", "max", "default"];
 const LEVEL_LABEL = { low: "Low", medium: "Med", high: "High", xhigh: "XHigh", max: "Max", default: "Default" };
-// The executor always thinks at high or above (ai-relay.ps1 enforces it too).
+// Build roles (the coding executor, a video cutter...) always think at high or above (ai-relay.ps1 enforces it too).
 const EXEC_LEVELS = ["high", "xhigh", "max"];
 // Model short names per agent; ai-relay.ps1 ($script:modelNames) turns them into model ids.
 const MODELS = {
@@ -47,8 +52,8 @@ const MODEL_MODES = {
 };
 const EFFORT_MODES = {
   recommended: { label: "Recommended", about: "Each role's own effort (coding: tester medium, the rest high)." },
-  default: { label: "Agent default", about: "Each agent uses its own setting; the executor still runs high." },
-  custom: { label: "Custom", about: "Choose per role. The executor is always high or above." },
+  default: { label: "Agent default", about: "Each agent uses its own setting; build roles (the executor) still run high." },
+  custom: { label: "Custom", about: "Choose per role. Build roles (the executor) are always high or above." },
 };
 
 export default class AiLauncher extends View {
@@ -145,6 +150,9 @@ export default class AiLauncher extends View {
 
   // ---------- the current team ----------
   teamRoles() { return this.teams[this.team] ?? this.teams.coding; }
+  // A build-kind role of the chosen team: never below high effort.
+  isBuild(role) { return this.teamRoles().some((r) => r.role === role && r.kind === "build"); }
+  kindOf(role) { return this.teamRoles().find((r) => r.role === role)?.kind ?? ""; }
   teamAgents() { return Object.fromEntries(this.teamRoles().map((r) => [r.role, r.agent])); }
   recommended() { return Object.fromEntries(this.teamRoles().filter((r) => r.effort !== "default").map((r) => [r.role, r.effort])); }
   judge() { const t = this.teamRoles(); return (t.find((r) => r.judge) ?? t[t.length - 1]).role; }
@@ -218,7 +226,7 @@ export default class AiLauncher extends View {
     if (this.effortMode === "recommended") return "recommended";
     if (this.effortMode === "default") return "none";
     const roles = this.usedRoles(m);
-    return roles.map((r) => `${r}=${this.effort[r] ?? "default"}`).join(",");
+    return roles.map((r) => `${r}=${this.isBuild(r) ? this.execLevel(this.effort[r]) : this.effort[r] ?? "default"}`).join(",");
   }
 
   // Roles this run can use: its stages, plus the fix-loop roles when it loops.
@@ -227,7 +235,7 @@ export default class AiLauncher extends View {
   effortText(m) {
     const e = this.effortMode === "recommended" ? this.recommended() : this.effortMode === "custom" ? this.effort : {};
     return m.stages
-      .map((r) => `${r} ${r === "executor" ? this.execLevel(e[r]) : e[r] ?? "default"}`).join(", ");
+      .map((r) => `${r} ${this.isBuild(r) ? this.execLevel(e[r]) : e[r] ?? "default"}`).join(", ");
   }
 
   execLevel(l) { return EXEC_LEVELS.includes(l) ? l : "high"; }
@@ -254,11 +262,11 @@ export default class AiLauncher extends View {
   }
 
   effortRow(t, role) {
-    const exec = role === "executor";
+    const exec = this.isBuild(role);
     const levels = exec ? EXEC_LEVELS : LEVELS;
     const value = exec ? this.execLevel(this.effort[role]) : this.effort[role] ?? "default";
     return h_flex().h(34).gap(10).items_center()
-      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t), { h: 20, size: 11.5, px: 8 })))
+      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t, this.kindOf(role)), { h: 20, size: 11.5, px: 8 })))
       .child(div().flex_1().child(this.segment(t, `effort-${role}`, levels.map((l) => ({ value: l, label: LEVEL_LABEL[l] })),
         value, (v) => { this.effort[role] = v; }, { grow: true, px: 6 })));
   }
@@ -266,7 +274,7 @@ export default class AiLauncher extends View {
   modelRow(t, role) {
     const agent = this.roles[role];
     return h_flex().h(34).gap(10).items_center()
-      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t), { h: 20, size: 11.5, px: 8 })))
+      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t, this.kindOf(role)), { h: 20, size: 11.5, px: 8 })))
       .child(div().flex_none().child(agentIcon(agent, 14)))
       .child(div().flex_1().child(this.segment(t, `model-${role}`,
         MODELS[agent].map(([v, label]) => ({ value: v, label, tip: v === "default" ? `${MODEL_DEFAULT[agent]} (the agent's own setting)` : undefined })),
@@ -293,7 +301,7 @@ export default class AiLauncher extends View {
 
   roleRow(t, role) {
     return h_flex().h(36).gap(10).items_center()
-      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t), { h: 20, size: 11.5, px: 8 })))
+      .child(h_flex().w(84).flex_none().child(pill(role, roleColor(role, t, this.kindOf(role)), { h: 20, size: 11.5, px: 8 })))
       .child(div().flex_1().child(this.segment(t, `role-${role}`, AGENT_KEYS.map((k) => ({ value: k, label: AGENTS[k].name, icon: agentIcon(k, 14) })),
         this.roles[role], (v) => { this.roles[role] = v; }, { grow: true, px: 8 })));
   }

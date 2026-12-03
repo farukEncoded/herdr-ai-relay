@@ -53,7 +53,20 @@ $chains = $defs.opencode.models
 $verdictOf = @{}
 foreach ($r in $rows) { if ($r.judge -and $r.verdict) { $verdictOf["$($r.relay)|$($r.task)|$($r.round)"] = [string]$r.verdict } }
 function Model-Label($r) { if ($r.model -and $r.model -ne 'default') { [string]$r.model } else { "$($r.agent) default" } }
-$groups = $rows | Group-Object { "$($_.role)|$($_.agent)|$(Model-Label $_)" }
+# D-040: group by the role's KIND, not its name (plan->planner, build->executor, check->tester, judge->reviewer), so a
+# video qc and a coding tester share check-kind evidence. Old rows have no roleKind/roleKinds: infer from the name.
+# Infer-RoleKind and Legacy-KindKey come from relay-select.ps1 (pure; one definition only, V9).
+. (Join-Path (Split-Path $PSScriptRoot -Parent) 'relay-select.ps1')
+function Role-KindKey($row) {
+  $kind = ''
+  if ($row.roleKinds -and $row.roleKinds.PSObject.Properties[[string]$row.role]) { $kind = [string]$row.roleKinds.([string]$row.role) }
+  elseif ($row.roleKind) { $kind = [string]$row.roleKind }
+  else { $kind = Infer-RoleKind ([string]$row.role) }
+  $lk = Legacy-KindKey $kind
+  if ($lk) { return $lk }
+  return [string]$row.role
+}
+$groups = $rows | Group-Object { "$(Role-KindKey $_)|$($_.agent)|$(Model-Label $_)" }
 $table = foreach ($g in $groups) {
   $p = $g.Name -split '\|', 3
   $judged = @($g.Group | Where-Object { -not $_.judge -and $verdictOf.ContainsKey("$($_.relay)|$($_.task)|$($_.round)") })

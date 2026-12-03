@@ -41,7 +41,16 @@ $script:fbWait = [int](Fb-Of 'waitMinutes' 20); $script:fbMaxWait = [int](Fb-Of 
 $script:usageDir = Join-Path $root 'usage'
 New-Item -ItemType Directory -Path $script:usageDir -Force | Out-Null
 $script:quotaFile = Join-Path $script:usageDir 'quota.json'
+# D-040: the default team's judge (judge:true or kind judge, else the last role, which becomes the judge); 'reviewer' otherwise.
 $script:judgeRole = 'reviewer'
+$tm = [string](Default-Of 'team' 'coding')
+$teams = Default-Of 'teams' $null
+if ($teams -and $teams.PSObject.Properties[$tm]) {
+  $roles = @($teams.$tm)
+  $j = @($roles | Where-Object { ($_.PSObject.Properties['judge'] -and $_.judge) -or ($_.PSObject.Properties['kind'] -and ([string]$_.kind).Trim() -ieq 'judge') } | Select-Object -First 1)
+  if ($j.Count) { $script:judgeRole = ([string]$j[0].role).ToLower() }
+  elseif ($roles.Count) { $script:judgeRole = ([string]$roles[-1].role).ToLower() }
+}
 $Folder = $root
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 

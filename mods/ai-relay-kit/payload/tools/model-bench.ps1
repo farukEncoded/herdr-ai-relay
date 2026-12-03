@@ -84,7 +84,14 @@ REPORTX
 ## Review
 (empty)
 '@
+# D-040: accept a role or a kind name; map to the bench's legacy role (plan->planner, build->executor,
+# check->tester, judge->reviewer). The switch/case below stays on these legacy keys on purpose (see D-040).
+function Normalize-Role([string]$r) {
+  switch (([string]$r).Trim().ToLower()) { 'plan' { return 'planner' } 'build' { return 'executor' } 'check' { return 'tester' } 'judge' { return 'reviewer' } }
+  return ([string]$r).Trim().ToLower()
+}
 function New-Project([string]$dir, [string]$role) {
+  $role = Normalize-Role $role
   if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
   W "$dir\package.json" '{ "name": "calc-app", "version": "1.0.0", "type": "module", "scripts": { "test": "node --test" } }'
   W "$dir\AGENTS.md" "# calc-app`nSmall calculator module (Node 22, ES modules). Tests: npm test (node --test).`nAuto-commit: yes`n"
@@ -119,6 +126,7 @@ function New-Project([string]$dir, [string]$role) {
 
 # ---------- grading ----------
 function Grade([string]$dir, [string]$role) {
+  $role = Normalize-Role $role
   $c = [ordered]@{}
   $done = Get-ChildItem "$dir\.ai\relay" -Filter 'stage-*.done' -ErrorAction SilentlyContinue | Select-Object -First 1
   # @() around the if: an if-expression unrolls a one-line file to a string ([0] would be its first letter).
@@ -171,7 +179,7 @@ if ($Queue) {
   $s = Get-Content (Join-Path $usage 'model-scout.json') -Raw | ConvertFrom-Json
   foreach ($q in @($s.benchQueue)) { if ($q.role -in @('tester', 'executor', 'reviewer')) { $jobs += [pscustomobject]@{ model = $q.model; role = $q.role; paid = [bool]$q.paid; est = $q.estUsd } } }
 } elseif ($Model) {
-  foreach ($r in ($Role -join ',' -split ',')) { $jobs += [pscustomobject]@{ model = $Model; role = $r.Trim(); paid = ($Model -notmatch ':free$'); est = $null } }
+  foreach ($r in ($Role -join ',' -split ',')) { $jobs += [pscustomobject]@{ model = $Model; role = (Normalize-Role $r); paid = ($Model -notmatch ':free$'); est = $null } }
 }
 if ($NoPaid) { $jobs = @($jobs | Where-Object { -not $_.paid }) }
 $jobs = @($jobs | Where-Object { -not $_.paid -or $null -eq $_.est -or [double]$_.est -le $cap })

@@ -7,13 +7,13 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, focused, theme, run, shared, watchFolder, appHome, home, checking, nextCommand, panes, openOverlay, notify, readTextFile } from "herdr";
+import { agents, focused, theme, run, shared, watchFolder, appHome, home, checking, nextCommand, panes, openOverlay, notify, readTextFile, settings } from "herdr";
 import {
   AGENTS, AGENT_KEYS, RELAY_ICON, relayIcon, agentIcon, icon, iconButton, pill, tip, roleColor, ago, minutes, relayLine,
   activeSpace, spaceDir, findRoot, readProject, join, baseName, samePath, loadRuns,
   continueWith, setupProtocol, getReview, relayControl, openHandoff, openLauncher, openCommands, AGENT_NAME,
   SHARED_FOCUS, focusPanel, onWindows, MOD,
-  notifyPath, parseJson, openModelReport, runModelReport, runScout, runTuner,
+  notifyPath, parseJson, openModelReport, runModelReport, runScout, runTuner, qualifyId,
 } from "./lib.js";
 import { Setup } from "./setup.js";
 
@@ -224,7 +224,24 @@ export default class AiProject extends View {
   }
 
   // One finished / running / skipped stage: "3 tester [Codex] Sol medium · 12m · 84k tok".
-  stageRow(t, s, current) {
+  // A terminal ID (the hc address) as a small chip; a click copies it (T-003). The row itself still focuses the tab.
+  // A remote project's IDs get its machine prefix, so the copied address works with hc here.
+  idChip(t, bare, key) {
+    const id = qualifyId(this.machine, bare);
+    const copied = this.copiedId === id;
+    return h_flex().id(`tid-${key}`).h(15).px(4).flex_none().items_center().rounded(4).border(1).border_color(t.border)
+      .font_family(settings()?.font_family ?? "JetBrains Mono").text_size(9.5).text_color(copied ? t.ansi2 : t.dim)
+      .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
+      .tooltip(copied ? `Copied ${id}` : `Terminal ${id}: click to copy its ID`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation(); cx.write_to_clipboard(id); this.copiedId = id; cx.notify();
+        cx.timer.after(1500, (cx) => { if (this.copiedId === id) { this.copiedId = null; cx.notify(); } });
+      })
+      .child(copied ? "copied" : id);
+  }
+
+  stageRow(t, s, current, kinds = {}) {
     const mark = s.state === "done" ? icon("check", 11) : s.state === "skipped" ? icon("x", 11)
       : div().size(7).rounded(4).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 1100 });
     const mins = s.state === "running" && s.started ? Math.floor((Date.now() - Date.parse(s.started)) / 60000) : s.minutes;
@@ -242,17 +259,18 @@ export default class AiProject extends View {
         .on_click(() => run("pane.focus", { terminal: s.terminal })))
       .child(h_flex().w(12).flex_none().justify_center().text_color(s.state === "done" ? t.ansi2 : t.dim).child(mark))
       .child(div().w(14).flex_none().text_size(11).text_color(t.dim).child(String(s.n)))
-      .child(pill(s.role ?? "?", roleColor(s.role, t), { h: 16, size: 10, px: 5 }))
+      .child(pill(s.role ?? "?", roleColor(s.role, t, kinds[s.role] ?? s.roleKind), { h: 16, size: 10, px: 5 }))
       .when(Boolean(AGENTS[s.agent]), (el) => el.child(agentIcon(s.agent, 12)))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(current ? t.foreground : t.muted).child(model))
       .when(s.verdict === "CHANGES_REQUESTED", (el) => el.child(div().flex_none().size(6).rounded(3).bg(t.ansi3)))
       .when(cleaned, (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi3).child("⌫")))
       .when(switched, (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi5).child("↻")))
+      .when(Boolean(s.terminal), (el) => el.child(this.idChip(t, s.terminal, `stage-${s.n}`)))
       .child(div().flex_none().text_size(10.5).text_color(t.dim).child([use.split(" · ")[0], `${mins ?? 0}m`].filter(Boolean).join(" · ")));
   }
 
   // One queued task: state, id, title, and the agents its Relay: line chose.
-  queueRow(t, q, i) {
+  queueRow(t, q, i, kinds = {}) {
     const color = q.state === "done" ? t.ansi2 : q.state === "running" ? t.accent : q.state === "pending" ? t.dim : t.ansi3;
     const mark = q.state === "done" ? icon("check", 11) : q.state === "running"
       ? div().size(7).rounded(4).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 1100 })
@@ -264,7 +282,8 @@ export default class AiProject extends View {
       .child(h_flex().w(12).flex_none().justify_center().text_color(color).child(mark))
       .child(div().flex_none().text_size(11).text_color(q.state === "running" ? t.foreground : t.muted).child(String(q.id ?? "")))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(String(q.title ?? "").replace(q.id, "").trim()))
-      .children(agents.filter(([role]) => role === "executor" || agents.length <= 2).map(([role, ag]) =>
+      // The build roles' agents (status.json config.kinds, D-040; old relays: the executor), or all when few.
+      .children(agents.filter(([role]) => (kinds[role] ?? (role === "executor" ? "build" : "")) === "build" || agents.length <= 2).map(([role, ag]) =>
         AGENTS[ag] ? agentIcon(ag, 12) : div().text_size(10).text_color(t.dim).child(ag)));
   }
 
@@ -458,6 +477,7 @@ export default class AiProject extends View {
           .child(pill(`Overnight · ${[r.until === "done" ? "until done" : r.until ? `until ${hhmm(r.until)}` : "",
             r.queueMode && r.maxCycles > 0 ? `${r.cycle || 1}/${r.maxCycles} cycles` : ""].filter(Boolean).join(" · ") || "on"}`, t.ansi4))))
         .child(div().flex_1())
+        .when(Boolean(r.relayTerminal), (el) => el.child(this.idChip(t, r.relayTerminal, "relay")))
         .when(r.live, (el) => el.child(r.state === "waiting" || !r.terminal
           ? iconButton("relay-goto", icon("arrow-right", 13), "Go to the AI Relay tab", () => this.act("goto-relay"), { size: 22 })
           : iconButton("relay-goto", icon("arrow-right", 13), "Go to this stage's tab", () => this.act("goto"), { size: 22 }))))
@@ -488,10 +508,10 @@ export default class AiProject extends View {
       // Queue mode: one row per task with its agents, then the stages of the current (or last) task.
       .when(queue.length > 0, (el) => el.child(v_flex().gap(1)
         .child(div().text_size(10.5).text_color(t.dim).child(`Queue · task ${Math.max(1, queue.findIndex((q) => q.id === r.currentTask) + 1 || queue.filter((q) => q.state !== "pending").length)} of ${queue.length}`))
-        .children(queue.map((q, i) => this.queueRow(t, q, i)))))
+        .children(queue.map((q, i) => this.queueRow(t, q, i, r.config?.kinds ?? {})))))
       .when(stages.length > 0, (el) => el.child(v_flex().gap(1)
         .children((queue.length ? stages.filter((s) => s.task === (r.currentTask || stages[stages.length - 1].task)) : stages)
-          .map((s) => this.stageRow(t, s, s.n === r.stage && r.live)))))
+          .map((s) => this.stageRow(t, s, s.n === r.stage && r.live, r.config?.kinds ?? {})))))
       // What this run was started with.
       .when(Boolean(r.config), (el) => el.child(div().id("relay-config").text_size(10.5).text_color(t.dim).truncate()
         .tooltip([r.config.team ? `team: ${r.config.team} (judge: ${r.config.judge})` : "", `stages: ${r.config.stages}`, `fix loop: ${r.config.loop} (max ${r.maxRounds})`, `effort: ${r.config.effort}`,

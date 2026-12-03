@@ -14,6 +14,7 @@ mods/ai-relay-kit-commands/   AI commands list
 mods/ai-relay-kit-handoff/    handoff viewer pane
 mods/ai-relay-kit-drawer/     optional floating relay drawer
 mods/ai-relay-kit-overnight/  Make overnight / Limits box
+mods/ai-relay-kit-terminals/  Terminals and their IDs (Ctrl+Alt+T)
 keys.json                     the keys the mods expect (merged into the user's keys.json)
 tests/                        test-setup.ps1, check-setup-render.ps1
 tools/                        sync-lib.ps1, check-all.ps1
@@ -98,7 +99,7 @@ These are the choices the relay is built on. If one has to change, say why in th
     limits. The relay's questions read keys themselves, so the switch also lands mid-question.
 16. **Overnight end per run**: `-Until <time>|done` and `-MaxCycles N` (0 = no limit). Whichever comes first ends
     the night, as does an empty queue.
-17. **Packaged as a Herdr-home-shaped folder**: six mods plus `keys.json`. The engine is the panel's `payload/`, and
+17. **Packaged as a Herdr-home-shaped folder**: seven mods plus `keys.json`. The engine is the panel's `payload/`, and
     `setup.ps1` does one action per click.
 
 ## Pull requests
