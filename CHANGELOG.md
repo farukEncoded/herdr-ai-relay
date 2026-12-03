@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-03)
+
+- **Panel stage rows:** a remote relay's tooltip shows the machine-prefixed terminal ID; on a narrow panel the
+  token count moves to the tooltip, so the model name fits beside the ID chip; minutes are rounded (`105m`).
+- **Terminals:** group headers have a fixed height, so a short list fits exactly and no longer scrolls a little.
+- **Setup**: the kit version is 0.5.1.
+
 ## 0.5.0 (2026-12-03)
 
 **Any team gets every relay feature.** Behaviour is keyed on what a role does, not what it is called.

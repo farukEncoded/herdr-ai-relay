@@ -10,6 +10,7 @@ import { theme, run, closeOverlay, props, readTextFile, checking, terminals, pan
 import { icon, join, parseRelay, baseName, machineOf, qualifyId } from "./lib.js";
 
 const ROW_H = 30;
+const GROUP_H = 27;   // a group header ("machine · space"), fixed so the list height below is exact
 
 export default class AiTerminals extends View {
   init(_props, cx) {
@@ -105,7 +106,7 @@ export default class AiTerminals extends View {
       const g = `${r.machine ? `${r.machine} · ` : ""}${r.space || "(no space)"}`;
       if (g !== group) {
         group = g;
-        list.push(div().px(10).pt(8).pb(2).flex_none().text_size(10.5).font_semibold().text_color(t.dim).child(g));
+        list.push(div().h(GROUP_H).px(10).pt(8).pb(2).flex_none().text_size(10.5).font_semibold().text_color(t.dim).child(g));
       }
       childOf[i] = list.length;
       const o = r.owner;
@@ -137,7 +138,7 @@ export default class AiTerminals extends View {
     };
     // A popup is as tall as its content, so the list gets a height of its own: up to about 15 rows, then it scrolls.
     const groups = list.length - n;
-    const listH = Math.min(15 * ROW_H, Math.max(ROW_H, n * ROW_H + groups * 24)) + 10;
+    const listH = Math.min(15 * ROW_H, Math.max(ROW_H, n * ROW_H + groups * GROUP_H)) + 10;
     return v_flex().id("ai-terminals").w_full().h(46 + listH + 26).bg(t.popover).text_size(12.8)
       .on_key_down((e, cx) => {
         if (e.key === "down") move(this.at + 1, cx);

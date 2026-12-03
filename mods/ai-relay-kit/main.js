@@ -223,7 +223,6 @@ export default class AiProject extends View {
       .child(iconButton("act-handoff", icon("handoff", 15), tip("Open handoff", "handoff"), () => this.act("handoff"), { size }));
   }
 
-  // One finished / running / skipped stage: "3 tester [Codex] Sol medium · 12m · 84k tok".
   // A terminal ID (the hc address) as a small chip; a click copies it (T-003). The row itself still focuses the tab.
   // A remote project's IDs get its machine prefix, so the copied address works with hc here.
   idChip(t, bare, key) {
@@ -241,6 +240,7 @@ export default class AiProject extends View {
       .child(copied ? "copied" : id);
   }
 
+  // One finished / running / skipped stage: "3 tester [Codex] Sol medium [t1k6] 84k tok · 12m".
   stageRow(t, s, current, kinds = {}) {
     const mark = s.state === "done" ? icon("check", 11) : s.state === "skipped" ? icon("x", 11)
       : div().size(7).rounded(4).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 1100 });
@@ -249,7 +249,7 @@ export default class AiProject extends View {
     const use = s.usage ? [s.usage.tokens ? `${kilo(s.usage.tokens)} tok` : "", s.usage.cost ? `$${s.usage.cost.toFixed(2)}` : ""].filter(Boolean).join(" · ") : "";
     const tipText = [`Stage ${s.n} · ${s.role} · ${AGENT_NAME(s.agent)}${s.here ? " (your own session)" : ""}`, s.label,
       `model ${s.model || "default"} · effort ${s.effort || "default"}`, `${mins ?? 0} min${s.by ? ` · done by ${s.by}` : ""}`,
-      use, s.verdict ? `verdict ${s.verdict}` : "", s.terminal ? `terminal ${s.terminal}` : "",
+      use, s.verdict ? `verdict ${s.verdict}` : "", s.terminal ? `terminal ${qualifyId(this.machine, s.terminal)}` : "",
       Array.isArray(s.cleaned) && s.cleaned.length ? `cleaned up after it: ${s.cleaned.join("; ")}` : "",
       Array.isArray(s.switches) && s.switches.length ? `quota fallback:\n${s.switches.join("\n")}` : ""].filter(Boolean).join("\n");
     const cleaned = Array.isArray(s.cleaned) && s.cleaned.length > 0;
@@ -266,7 +266,9 @@ export default class AiProject extends View {
       .when(cleaned, (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi3).child("⌫")))
       .when(switched, (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi5).child("↻")))
       .when(Boolean(s.terminal), (el) => el.child(this.idChip(t, s.terminal, `stage-${s.n}`)))
-      .child(div().flex_none().text_size(10.5).text_color(t.dim).child([use.split(" · ")[0], `${mins ?? 0}m`].filter(Boolean).join(" · ")));
+      // A narrow panel leaves the tokens to the tooltip, so the model name is not cut down to two letters (T-003 L3).
+      .child(div().flex_none().text_size(10.5).text_color(t.dim)
+        .child([this.width >= 360 ? use.split(" · ")[0] : "", `${Math.round(mins ?? 0)}m`].filter(Boolean).join(" · ")));
   }
 
   // One queued task: state, id, title, and the agents its Relay: line chose.
