@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.3 (2026-12-03)
+
+**Less memory: finished tabs close as soon as their work is done.** Every open tab keeps its agent running, and a
+finished Claude stage holds about 600 MB.
+- **Stage tabs** close right after their stage is done (once the relay has read its result), not when the whole run
+  ends, so a fix loop or an overnight queue no longer keeps every finished agent alive. Failed stages, your own session
+  and tabs you typed into, or added a pane to, still stay. `relay-defaults.json` `closeDoneTabs`: `"stage"` (default),
+  `"run"` (the old behaviour) or `false`.
+- **Fix:** a finished relay now really ends. Its summary showed the git history through a pager, so the relay waited at
+  the pager's `:` prompt forever. It now prints the last 15 commits.
+- **AI Relay tabs:** a new relay closes the project's earlier, finished *AI Relay* tabs. An overnight or queue run
+  closes its own tab when it has finished (`closeRelayTab`: `"overnight"`, `"always"` or `"never"`); a daytime run
+  keeps it so you can read the summary. An old tab closes only when nothing runs in it: its shell is back at the plain
+  `PS C:\...>` prompt. With a custom prompt (oh-my-posh, starship) old tabs stay open; `relay cleanup` closes them.
+- **Tests:** `relay-stop` checks when stage and relay tabs close and that the summary never opens a pager.
+- **Setup**: the kit version is 0.5.3.
+
 ## 0.5.2 (2026-12-03)
 
 - **Fix:** a relay started by an agent with a bad `-Stages`, `-Loop`, `-Effort` or `-Model` now stops at once with

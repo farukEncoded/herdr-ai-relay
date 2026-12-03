@@ -1,5 +1,6 @@
 # Tests for D-039 (relay bugs of 2026-11-28 from a client project): quota/credit detection (bug 8), abandoned stages killed and
-# their work kept (bugs 1-2), finished tabs closed and 'relay cleanup' (bug 3).
+# their work kept (bugs 1-2), finished tabs closed and 'relay cleanup' (bug 3). D-048 (3 Dec): a done stage's tab closes
+# right after the stage, the summary never opens a pager, earlier relays' 'AI Relay' tabs close, overnight runs close their own.
 # Run:  powershell -ExecutionPolicy Bypass -File tests\relay-stop.tests.ps1 [-NoLive]
 # The real functions are loaded from ai-relay.ps1. The live part starts a throwaway Herdr terminal (hc) whose "agent"
 # ignores interrupts and starts a child process, and checks End-Stage ends both; -NoLive skips it.
@@ -13,7 +14,8 @@ function Check([string]$name, $got, $want) {
 }
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-relay.ps1'), [ref]$null, [ref]$null)
 $want = @('Quote-Arg', 'Invoke-Native', 'Find-Exe', 'Stop-Agent', 'Test-QuotaSignal', 'Get-Porcelain', 'Get-StagePaths', 'Find-Secrets',
-          'Save-StageWork', 'End-Stage', 'Select-DoneTabs', 'Invoke-RelayCleanup', 'Get-LiveRelay', 'Porc-Path')
+          'Save-StageWork', 'End-Stage', 'Select-DoneTabs', 'Invoke-RelayCleanup', 'Get-LiveRelay', 'Porc-Path',
+          'Close-TabsMode', 'Close-StageTab', 'Close-RunTabs', 'Select-OldRelayTabs', 'Close-OwnRelayTab', 'Show-Summary')
 foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { if ($f.Name -in $want) { . ([scriptblock]::Create($f.Extent.Text)) } }
 $script:gitExe = (Get-Command git | Select-Object -First 1).Source
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("relay-stop-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -88,6 +90,148 @@ try {
   [IO.File]::WriteAllText((Join-Path $relayDir 'status.json'), (@{ state = 'running'; stage = 3; updated = (Get-Date).ToString('o') } | ConvertTo-Json))
   $code = Invoke-RelayCleanup 6>$null
   Check 'relay cleanup refuses while a relay runs' $code 1
+
+  Write-Host "`nD-048: tabs close as soon as their work is done" -ForegroundColor Cyan
+  $modes = foreach ($v in @($null, $true, $false, 'stage', 'run', ' Run ', 'end', 'off', 'never', '0', 'whatever')) { Close-TabsMode $v }
+  Check 'closeDoneTabs: missing/true/stage -> stage, run/end -> run, false/off/never/0 -> off, unknown -> stage' ($modes -join ',') 'stage,stage,off,stage,run,run,run,off,off,off,stage'
+  & {
+    # Stubs in this scope only (PowerShell looks names up through the caller's scopes): no Herdr, no hc, no waiting.
+    $script:defs = @{ closeDoneGraceSeconds = 0 }
+    function Default-Of($k, $d) { if ($script:defs.ContainsKey($k)) { return $script:defs[$k] }; return $d }
+    function Find-Exe { 'hc' }
+    function Invoke-Native($exe, $a, $t) { $script:gets++; if ($script:hcDown) { throw 'hc not reachable' }
+      $st = $(if ($script:working -gt 0) { $script:working--; 'working' } else { 'idle' })
+      return @{ Code = 0; Out = (@{ turn = $script:turn; status = @{ app = 'claude-code'; state = $st } } | ConvertTo-Json -Compress) } }
+    function Herdr([string[]]$cmdArgs) { $script:herdr += ,($cmdArgs -join ' ') }
+    $script:countOf = @{}; $script:hcDown = $false
+    function Find-TabOf([string]$t) { if ($t -eq 'gone') { return $null }
+      return @{ id = "tab-$t"; name = $script:tabName; space = 's'; count = $(if ($script:countOf.ContainsKey($t)) { $script:countOf[$t] } else { $script:tabCount }) } }
+    function Start-Sleep { }
+    $script:sentTo = @{}; $script:turn = 1; $script:working = 0; $script:tabName = '1 tester - claude'; $script:tabCount = 1
+    $run = { param($e, $t) $script:herdr = @(); [void](Close-StageTab $e $t 6>$null); ($script:herdr -join ' / ') }
+    Check 'a done stage closes its tab at once' (& $run @{ n = 1; state = 'done'; here = $false } 't9') 'do tab.close --id tab-t9 --confirmed true'
+    Check 'a skipped (failed) stage keeps its tab' (& $run @{ n = 2; state = 'skipped'; here = $false } 't9') ''
+    Check 'your own session (a "me" stage) is never closed' (& $run @{ n = 3; state = 'done'; here = $true } 't9') ''
+    $script:turn = 3
+    Check 'a tab you typed into stays' (& $run @{ n = 4; state = 'done'; here = $false } 't9') ''
+    $script:turn = 1; $script:sentTo['t8'] = 3; $script:turn = 3
+    Check '... but the relay''s own nudges don''t count as typing' (& $run @{ n = 5; state = 'done'; here = $false } 't8') 'do tab.close --id tab-t8 --confirmed true'
+    $script:turn = 1
+    Check 'no tab any more: nothing to do' (& $run @{ n = 6; state = 'done'; here = $false } 'gone') ''
+    $script:defs.closeDoneTabs = 'run'
+    Check 'closeDoneTabs "run": only at the end of the run (as before)' (& $run @{ n = 7; state = 'done'; here = $false } 't9') ''
+    $script:defs.closeDoneTabs = $false
+    Check 'closeDoneTabs false: never' (& $run @{ n = 8; state = 'done'; here = $false } 't9') ''
+    $script:defs.Remove('closeDoneTabs'); $script:defs.closeDoneGraceSeconds = 60; $script:working = 2; $script:gets = 0
+    Check 'still working after its marker: waits for it to settle, then closes' (& $run @{ n = 9; state = 'done'; here = $false } 't9') 'do tab.close --id tab-t9 --confirmed true'
+    Check '... asking Herdr until it is idle' $script:gets 3
+    $script:defs.closeDoneGraceSeconds = 0; $script:tabCount = 2
+    Check 'a stage tab you added a pane to stays (review F2)' (& $run @{ n = 10; state = 'done'; here = $false } 't9') ''
+    $script:tabCount = 1; $script:hcDown = $true
+    Check 'a tab whose state Herdr can''t give stays (it might have been typed into; review N1)' (& $run @{ n = 11; state = 'done'; here = $false } 't9') ''
+    $script:hcDown = $false
+
+    # At the end of the run: only tabs still there; a split one and failed ones stay.
+    $script:history = @(
+      [ordered]@{ n = 1; state = 'done'; terminal = 't1'; here = $false }
+      [ordered]@{ n = 2; state = 'done'; terminal = 'gone'; here = $false }
+      [ordered]@{ n = 3; state = 'done'; terminal = 't3'; here = $false }
+      [ordered]@{ n = 4; state = 'skipped'; terminal = 't4'; here = $false }
+      [ordered]@{ n = 5; state = 'done'; terminal = ''; here = $false })
+    $script:countOf = @{ t3 = 2 }; $script:herdr = @()
+    $endMsg = (Close-RunTabs 6>&1 | Out-String).Trim()
+    Check 'run end: closes the done tab still open, not one already closed' ($script:herdr -join ' / ') 'do tab.close --id tab-t1 --confirmed true'
+    Check '... and says what it kept and why' $endMsg 'closed 1 finished stage tab(s); kept stage 4 (skipped), stage 3 (you added a pane).'
+    $script:countOf = @{}
+
+    # The relay's own tab: an overnight/queue run closes it when it has finished; a daytime one stays.
+    $own = { param($batch) $script:herdr = @(); [void](Close-OwnRelayTab $batch 6>$null); ($script:herdr -join ' / ') }
+    $savedTid = $env:HC_TERMINAL_ID; $env:HC_TERMINAL_ID = 'tr1'; $script:tabName = 'AI Relay'; $script:tabCount = 1
+    Check 'an overnight or queue run closes its own AI Relay tab' (& $own $true) 'do tab.close --id tab-tr1 --confirmed true'
+    Check 'a daytime run keeps it (you read the summary)' (& $own $false) ''
+    $script:defs.closeRelayTab = 'always'
+    Check 'closeRelayTab "always": daytime too' (& $own $false) 'do tab.close --id tab-tr1 --confirmed true'
+    $script:defs.closeRelayTab = 'never'
+    Check 'closeRelayTab "never": not even overnight' (& $own $true) ''
+    $script:defs.Remove('closeRelayTab'); $script:tabName = 'my shell'
+    Check 'a tab that isn''t the relay''s own (you ran relay in your shell) stays' (& $own $true) ''
+    $script:tabName = 'AI Relay'; $script:tabCount = 2
+    Check 'an AI Relay tab you split (more than this terminal) stays' (& $own $true) ''
+    if ($null -eq $savedTid) { Remove-Item Env:HC_TERMINAL_ID -ErrorAction SilentlyContinue } else { $env:HC_TERMINAL_ID = $savedTid }
+  }
+
+  # Earlier relays' 'AI Relay' tabs: which the next relay for the project closes.
+  $P = 'C:\work\proj'
+  $tabOf = { param($id, $name, $terms) [pscustomobject]@{ id = $id; name = $name; terminals = @($terms | ForEach-Object { [pscustomobject]@{ terminal = $_ } }) } }
+  $ls = [pscustomobject]@{ spaces = @([pscustomobject]@{ tabs = @(
+    (& $tabOf 'a' 'AI Relay' @('r1')), (& $tabOf 'b' 'AI Relay' @('me')), (& $tabOf 'c' 'AI Relay' @('r3')), (& $tabOf 'd' 'AI Relay' @('r4')),
+    (& $tabOf 'e' 'Codex' @('r5')), (& $tabOf 'f' 'AI Relay' @('r6')), (& $tabOf 'g' 'AI Relay' @('r7')), (& $tabOf 'h' 'AI Relay' @('r8')),
+    (& $tabOf 'i' 'AI Relay' @('r1b', 'r3b')), (& $tabOf 'j' 'AI Relay' @()), (& $tabOf 'k' 'AI Relay' @('r11'))) }) }
+  $ls.spaces[0].tabs += @((& $tabOf 'l' 'AI Relay' @('r12')), (& $tabOf 'm' 'AI Relay' @('r13')), (& $tabOf 'n' 'AI Relay' @('r14')),
+    (& $tabOf 'o' 'AI Relay' @('r15')), (& $tabOf 'p' 'AI Relay' @('r16')), (& $tabOf 'q' 'AI Relay' @('r17')))
+  # hc get: an agent-started relay runs as a child of 'powershell -NoExit' (its tab's own process, pid 100); once it has
+  # ended, Herdr's foreground process is that shell again. A launcher relay is the tab's own process.
+  $noExit = @('powershell.exe', '-NoExit', '-Command', "& 'powershell.exe' '-File' 'ai-relay.ps1'")
+  $direct = @('powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'ai-relay.ps1')
+  $ri = { param($cwd, $state = 'live', $fg = 100, $argv = $noExit, $app = $null)
+    [pscustomobject]@{ cwd = $cwd; state = $state; pid = 100; argv = $argv
+      foreground = $(if ($null -ne $fg) { [pscustomobject]@{ pid = $fg; name = 'x.exe' } })
+      status = $(if ($app) { [pscustomobject]@{ app = $app; state = 'idle' } }) } }
+  $infoOf = @{
+    r1 = (& $ri $P); me = (& $ri $P); r3 = (& $ri 'C:\work\other'); r4 = (& $ri $P 'live' 100 $noExit 'claude-code')
+    r5 = (& $ri $P); r6 = (& $ri $P); r7 = (& $ri ($P + '\web')); r1b = (& $ri $P); r3b = (& $ri 'C:\work\other')
+    r11 = (& $ri 'C:/Work/Proj/')
+    r12 = (& $ri $P 'live' 200)             # its relay still runs (a child of the shell)
+    r13 = (& $ri $P 'live' 300)             # you started npm run dev in the old tab
+    r14 = (& $ri $P 'live' 100 $direct)     # a launcher relay, running: it is the tab's own process
+    r15 = (& $ri $P 'finished' 100 $direct) # a launcher relay that has ended
+    r16 = (& $ri $P 'live' $null)           # Herdr can't say what runs in it
+    r17 = (& $ri $P $null 100 $noExit)      # no state given
+    r18 = (& $ri $P); r19 = (& $ri $P); r20 = (& $ri $P)
+    r21 = (& $ri $P 'exited' 100 $noExit) } # a state Herdr may add one day
+  $ls.spaces[0].tabs += @((& $tabOf 'r' 'AI Relay' @('r18')), (& $tabOf 's' 'AI Relay' @('r19')), (& $tabOf 't' 'AI Relay' @('r20')),
+    (& $tabOf 'u' 'AI Relay' @('r21')))
+  # The screen's last non-empty line: a bare prompt once the shell is idle.
+  $screenOf = @{}; foreach ($k in @($infoOf.Keys)) { $screenOf[$k] = 'PS C:\work\proj>' }
+  $screenOf['r11'] = 'PS C:\Work\Proj> '
+  $screenOf['r18'] = 'PS C:\work\proj> Start-Sleep -Seconds 25'   # in-process: the shell stays the foreground (re-review F1b)
+  $screenOf['r19'] = '  done by claude-cli/opus-5.5  |  verdict: APPROVED'   # a .ps1 typed into it, still printing
+  $screenOf.Remove('r20')                                         # no screen
+  $old = Select-OldRelayTabs $ls $infoOf $screenOf $P 'me' 'r6'
+  Check 'earlier relays'' AI Relay tabs for this project close once nothing runs in them (any path spelling)' ($old -join ',') 'a,k,o'
+  Check '... never this relay''s own, another or a nested project''s (review F1), one running an agent, a live relay''s, an unknown or other tab' `
+    ([bool](@($old | Where-Object { $_ -in @('b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j') }).Count)) 'False'
+  Check '... nor one where a relay or your own command still runs, or Herdr can''t tell (review F1)' `
+    ([bool](@($old | Where-Object { $_ -in @('l', 'm', 'n', 'p', 'q') }).Count)) 'False'
+  Check '... nor a PowerShell command running inside the old shell, or no screen to tell (re-review F1b)' `
+    ([bool](@($old | Where-Object { $_ -in @('r', 's', 't') }).Count)) 'False'
+  Check '... nor a state other than live or finished (re-review N1)' ([bool]('u' -in $old)) 'False'
+
+  # Show-Summary: no pager, last 15 commits (a finished relay waited in 'less' forever, 3 Dec).
+  $sumDir = Join-Path $tmp 'sum'; New-Item -ItemType Directory $sumDir -Force | Out-Null
+  $keepFolder = $Folder; $Folder = $sumDir
+  Git @('init', '-q'); Git @('config', 'user.email', 't@t'); Git @('config', 'user.name', 't')
+  for ($k = 1; $k -le 20; $k++) { Git @('commit', '-q', '--allow-empty', '-m', "c$k") | Out-Null }
+  # (this file's own Git helper would shadow git.exe inside Show-Summary: names are case-insensitive)
+  $sumOut = @(& { function git { & $script:gitExe @args }; Show-Summary 6>$null } | Where-Object { "$_" -match '^  t \| c\d+$' })
+  $Folder = $keepFolder
+  Check 'the summary lists the last 15 commits, newest first' "$($sumOut.Count) $($sumOut[0].Trim())" '15 t | c20'
+  $sumAst = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-Summary' }, $true)
+  Check '... and never opens a pager' ([bool]($sumAst.Extent.Text -match 'git --no-pager log -n 15')) 'True'
+
+  # Where the relay calls them.
+  $src = [IO.File]::ReadAllText((Join-Path $root 'ai-relay.ps1'))
+  $runStage = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Run-Stage' }, $true).Extent.Text
+  $iDone = $runStage.IndexOf('"  done by {0}'); $iClose = $runStage.IndexOf('Close-StageTab $entry ([string]$tab.terminal)')
+  Check 'Run-Stage closes the tab after it has read the result (the "done by" line)' ($iDone -gt 0 -and $iClose -gt $iDone) 'True'
+  $lines = @($src -split "`r?`n")
+  $at = { param($text) for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -eq $text) { return $k } }; return -1 }
+  $h = & $at 'Write-Host "`nRelay for ''$name''" -ForegroundColor Cyan'
+  Check 'a relay closes earlier AI Relay tabs when it starts' ($h -gt 0 -and $lines[$h + 1].StartsWith('try { Close-OldRelayTabs }')) 'True'
+  $q = & $at '  Close-OwnRelayTab $true   # D-048: an overnight or queue run leaves nothing running'
+  Check 'a queue closes its own tab after its summary' ($q -gt 0 -and $lines[$q - 1] -eq '  Show-Summary') 'True'
+  $last = @($lines | Where-Object { $_.Trim() })[-1]
+  Check 'a plain run does when it is overnight (its last step)' ($last.StartsWith('Close-OwnRelayTab ([bool]$Overnight)')) 'True'
 
   if (-not $NoLive -and (Get-Command hc -ErrorAction SilentlyContinue)) {
     Write-Host "`nBug 1 (live): a stage that ignores interrupts is ended for good" -ForegroundColor Cyan

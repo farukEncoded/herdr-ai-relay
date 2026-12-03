@@ -955,7 +955,9 @@ function Show-Summary {
   Push-Location $Folder
   try {
     Write-Host "`nGit history (author | message):"
-    git log --format='  %an | %s' 2>$null
+    # D-048: --no-pager and a limit: without them git opened 'less' on the whole history and the finished relay
+    # waited at its ':' prompt forever (4 such relays held ~240 MB each on 3 Dec).
+    git --no-pager log -n 15 --format='  %an | %s' 2>$null
     Write-Host "`n.ai/LOG.md (last 12 lines):"
     Get-Content '.ai\LOG.md' -ErrorAction SilentlyContinue | Select-Object -Last 12 | ForEach-Object { "  $_" }
   } finally { Pop-Location }
@@ -2675,7 +2677,7 @@ $script:sentTo = @{}
 function Find-TabOf([string]$terminal) {
   if (-not $terminal) { return $null }
   try { $ls = Herdr @('ls') } catch { return $null }
-  foreach ($s in @($ls.spaces)) { foreach ($t in @($s.tabs)) { foreach ($x in @($t.terminals)) { if ([string]$x.terminal -eq $terminal) { return @{ id = [string]$t.id; name = [string]$t.name; space = [string]$s.id } } } } }
+  foreach ($s in @($ls.spaces)) { foreach ($t in @($s.tabs)) { foreach ($x in @($t.terminals)) { if ([string]$x.terminal -eq $terminal) { return @{ id = [string]$t.id; name = [string]$t.name; space = [string]$s.id; count = @($t.terminals).Count } } } } }
   return $null
 }
 # A stage whose .done marker is in: its tab says so, whatever the agent's own task list shows (Herdr may still show
@@ -2718,21 +2720,135 @@ function Select-DoneTabs($history, $turnOf, $sent) {
     if ($h.state -ne 'done') { $keep += "stage $($h.n) ($($h.state))"; continue }
     $t = [string]$h.terminal
     $mine = if ($sent.ContainsKey($t)) { [int]$sent[$t] } else { 1 }
-    if ($turnOf.ContainsKey($t) -and [int]$turnOf[$t] -gt $mine) { $keep += "stage $($h.n) (you typed into it)"; continue }
+    if (-not $turnOf.ContainsKey($t)) { $keep += "stage $($h.n) (could not read its state)"; continue }   # D-048 review N1
+    if ([int]$turnOf[$t] -gt $mine) { $keep += "stage $($h.n) (you typed into it)"; continue }
     $close += $h
   }
   return @{ close = $close; keep = $keep }
 }
-# When a run finishes or is stopped: close its finished stage tabs (relay-defaults.json "closeDoneTabs", default on).
-function Close-RunTabs {
-  if (-not [bool](Default-Of 'closeDoneTabs' $true)) { return }
+# D-048: when finished stage tabs close (relay-defaults.json "closeDoneTabs"): 'stage' = right after each stage (the
+# default; also true or missing), 'run' = only when the run ends (D-039 as it was), 'off' = never (false).
+function Close-TabsMode($v) {
+  if ($null -eq $v) { return 'stage' }
+  if ($v -is [bool]) { if ($v) { return 'stage' } else { return 'off' } }
+  $s = ([string]$v).Trim().ToLower()
+  if ($s -in @('run', 'end')) { return 'run' }
+  if ($s -in @('off', 'false', 'no', 'never', '0', '')) { return 'off' }
+  return 'stage'
+}
+# D-048 (2026-12-03): a done stage's agent stays alive in its tab (a finished Claude stage held ~590 MB, Codex ~220 MB),
+# so in a fix loop or an overnight queue every finished stage piled up until the run ended. Once the relay has read the
+# stage's result (marker, LOG, commits, verdict, usage, leftovers), its tab closes; same keep rules as Close-RunTabs.
+# The agent writes the marker as its very last action; it gets $grace seconds to settle (Herdr status not 'working').
+function Close-StageTab($entry, [string]$terminal) {
+  if ((Close-TabsMode (Default-Of 'closeDoneTabs' $true)) -ne 'stage') { return }
+  if (-not $terminal -or $entry.here -or $entry.state -ne 'done') { return }
   $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $grace = [int](Default-Of 'closeDoneGraceSeconds' 20)
+  $until = (Get-Date).AddSeconds($grace); $info = $null
+  while ($true) {
+    try { $info = (Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json } catch { $info = $null }
+    if (-not $info -or [string]$info.status.state -ne 'working' -or (Get-Date) -ge $until) { break }
+    Start-Sleep -Seconds 2
+  }
+  $turnOf = @{}; if ($info -and $null -ne $info.turn) { $turnOf[$terminal] = [int]$info.turn }
+  $probe = @{ n = $entry.n; terminal = $terminal; here = $false; state = 'done' }
+  $pick = Select-DoneTabs @($probe) $turnOf $script:sentTo
+  if (-not @($pick.close).Count) { Write-Host "  tab kept open: $($pick.keep -join ', ')." -ForegroundColor DarkGray; return }
+  $tab = Find-TabOf $terminal
+  if (-not $tab) { return }
+  if ($tab.count -gt 1) { Write-Host "  tab kept open: you added a pane to it." -ForegroundColor DarkGray; return }   # review F2
+  try { [void](Herdr @('do', 'tab.close', '--id', $tab.id, '--confirmed', 'true')); Write-Host "  closed its tab (frees the agent's memory)." -ForegroundColor DarkGray }
+  catch { Write-Host "  could not close its tab ($($_.Exception.Message)); it closes when the run ends." -ForegroundColor DarkGray }
+}
+# When a run finishes or is stopped: close its finished stage tabs still open (closeDoneTabs 'run', or ones kept/missed).
+function Close-RunTabs {
+  if ((Close-TabsMode (Default-Of 'closeDoneTabs' $true)) -eq 'off') { return }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  # Only stages whose tab is still there (D-048 closes most right after their stage).
+  $open = @(); $tabOf = @{}
+  foreach ($h in @($script:history)) { if ($h.terminal) { $tb = Find-TabOf ([string]$h.terminal); if ($tb) { $open += $h; $tabOf[[string]$h.terminal] = $tb } } }
   $turnOf = @{}
-  foreach ($h in @($script:history)) { if ($h.terminal) { try { $turnOf[[string]$h.terminal] = [int](((Invoke-Native $hcExe @('get', [string]$h.terminal, '--json') 30).Out | ConvertFrom-Json).turn) } catch {} } }
-  $pick = Select-DoneTabs $script:history $turnOf $script:sentTo
-  $closed = 0
-  foreach ($h in $pick.close) { $tab = Find-TabOf ([string]$h.terminal); if ($tab) { try { [void](Herdr @('do', 'tab.close', '--id', $tab.id, '--confirmed', 'true')); $closed++ } catch {} } }
-  if ($closed -or $pick.keep.Count) { Write-Host "  closed $closed finished stage tab(s)$(if ($pick.keep.Count) { "; kept $($pick.keep -join ', ')" })." -ForegroundColor DarkGray }
+  foreach ($h in $open) { try { $turnOf[[string]$h.terminal] = [int](((Invoke-Native $hcExe @('get', [string]$h.terminal, '--json') 30).Out | ConvertFrom-Json).turn) } catch {} }
+  $pick = Select-DoneTabs $open $turnOf $script:sentTo
+  $closed = 0; $keep = @($pick.keep)
+  foreach ($h in $pick.close) {
+    $tab = $tabOf[[string]$h.terminal]
+    if ($tab.count -gt 1) { $keep += "stage $($h.n) (you added a pane)"; continue }   # D-048 review F2
+    try { [void](Herdr @('do', 'tab.close', '--id', $tab.id, '--confirmed', 'true')); $closed++ } catch {}
+  }
+  if ($closed -or $keep.Count) { Write-Host "  closed $closed finished stage tab(s)$(if ($keep.Count) { "; kept $($keep -join ', ')" })." -ForegroundColor DarkGray }
+}
+# D-048: the relay's own 'AI Relay' tab. Its tab holds a shell (~60 MB) once the relay has ended; it is closed by the
+# next relay for the same project, so a day of relays doesn't leave a row of them. Only tabs named 'AI Relay' (the
+# relay and the launcher name their tabs so) whose terminals are all in exactly this folder (a nested project's relay
+# is not ours) and run nothing: the terminal has ended, or it is a -NoExit shell (how an agent-started relay runs) back
+# at its prompt (Herdr's foreground process is the shell itself). A running relay, a command you started in the old
+# tab, or a launcher relay (the relay is the tab's own process) keeps its tab. Never this relay's own terminal, nor the
+# one in status.json whose relay pid still runs.
+# Re-review F1b: a command PowerShell runs in-process (a cmdlet, a .ps1 such as ai-relay.ps1 typed into the old tab)
+# leaves the shell as the foreground process, so the shell must also be back at a bare prompt: the screen's last
+# non-empty line ($screenOf) is 'PS <path>>' and nothing after it. Only Herdr's 'finished' counts as ended (re-review N1).
+function Select-OldRelayTabs($ls, $infoOf, $screenOf, [string]$folder, [string]$me, [string]$keepTerm) {
+  $norm = { param($p) ([string]$p).Replace('/', '\').TrimEnd('\').ToLower() }
+  $proj = & $norm $folder
+  $close = @()
+  foreach ($s in @($ls.spaces)) {
+    foreach ($t in @($s.tabs)) {
+      if ([string]$t.name -ne 'AI Relay') { continue }
+      $terms = @($t.terminals | ForEach-Object { [string]$_.terminal } | Where-Object { $_ })
+      if (-not $terms.Count -or ($me -and $me -in $terms) -or ($keepTerm -and $keepTerm -in $terms)) { continue }
+      $ok = $true
+      foreach ($x in $terms) {
+        $i = $infoOf[$x]
+        if (-not $i) { $ok = $false; break }
+        if ((& $norm $i.cwd) -ne $proj) { $ok = $false; break }
+        if ($i.status -and [string]$i.status.app) { $ok = $false; break }   # an agent runs in it: not a relay shell
+        $state = [string]$i.state
+        if ($state -eq 'finished') { continue }   # it has ended: nothing runs in it
+        if ($state -ne 'live') { $ok = $false; break }   # an unknown state: keep it
+        # review F1: something may still run in it
+        $idle = $i.foreground -and $i.pid -and [int]$i.foreground.pid -eq [int]$i.pid -and (@($i.argv) -contains '-NoExit') -and
+                ([string]$screenOf[$x] -match '^PS .+>\s*$')
+        if (-not $idle) { $ok = $false; break }
+      }
+      if ($ok) { $close += [string]$t.id }
+    }
+  }
+  return $close
+}
+function Close-OldRelayTabs {
+  if (-not [bool](Default-Of 'closeOldRelayTabs' $true)) { return }
+  try { $ls = Herdr @('ls') } catch { return }
+  $keepTerm = ''
+  try {
+    $st = Get-Content (Join-Path $Folder '.ai\relay\status.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($st.state -in @('running', 'waiting', 'paused') -and $st.pid -and [int]$st.pid -ne $PID -and (Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue)) { $keepTerm = [string]$st.relayTerminal }
+  } catch {}
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $infoOf = @{}; $screenOf = @{}
+  foreach ($s in @($ls.spaces)) { foreach ($t in @($s.tabs)) { if ([string]$t.name -eq 'AI Relay') { foreach ($x in @($t.terminals)) {
+    $tid = [string]$x.terminal
+    try { $infoOf[$tid] = (Invoke-Native $hcExe @('get', $tid, '--json') 30).Out | ConvertFrom-Json } catch {}
+    # The screen's last non-empty line (re-review F1b: is the shell back at a bare prompt?).
+    try { $screenOf[$tid] = [string](@(((Invoke-Native $hcExe @('read', $tid, '--lines', '5') 30).Out -split "`r?`n") | Where-Object { $_.Trim() }) | Select-Object -Last 1) } catch {} } } } }
+  $n = 0
+  foreach ($id in (Select-OldRelayTabs $ls $infoOf $screenOf $Folder ([string]$env:HC_TERMINAL_ID) $keepTerm)) { try { [void](Herdr @('do', 'tab.close', '--id', $id, '--confirmed', 'true')); $n++ } catch {} }
+  if ($n) { Write-Host "  closed $n 'AI Relay' tab(s) of earlier relays for this project." -ForegroundColor DarkGray }
+}
+# D-048: an overnight or queue run closes its own 'AI Relay' tab once it has finished: the night report, LOG, panel and
+# the notification hold the outcome, and nothing is left running in the morning. relay-defaults.json "closeRelayTab":
+# 'overnight' (default: overnight and queue runs), 'always', 'never'. A tab holding more than this terminal stays.
+function Close-OwnRelayTab([bool]$batch) {
+  $mode = ([string](Default-Of 'closeRelayTab' 'overnight')).Trim().ToLower()
+  if ($mode -in @('never', 'off', 'false', 'no')) { return }
+  if ($mode -ne 'always' -and -not $batch) { return }
+  $me = [string]$env:HC_TERMINAL_ID
+  $tab = Find-TabOf $me
+  if (-not $tab -or $tab.name -ne 'AI Relay' -or $tab.count -gt 1) { return }
+  Write-Host "`nThis tab closes in 15 s (the outcome is in .ai/HANDOFF.md, .ai/LOG.md and the panel)." -ForegroundColor DarkGray
+  Start-Sleep -Seconds 15
+  try { [void](Herdr @('do', 'tab.close', '--id', $tab.id, '--confirmed', 'true')) } catch {}
 }
 # 'relay cleanup' / -Cleanup: close a project's finished relay tabs and end its orphaned stage processes, in one safe
 # command (agents can't bulk-kill Herdr terminals themselves: Claude Code's safety check refuses it). Refuses while a
@@ -3657,6 +3773,7 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   Write-Status 'running' $st $label ([string]$tab.terminal)
   $costNote = if ($entry.usage -and $null -ne $entry.usage.cost) { "  |  `${0:N2}" -f [double]$entry.usage.cost } else { '' }
   Write-Host ("  done by {0}  |  {1} new LOG line(s)  |  {2:N0} min{3}{4}" -f $who, $added, ((Get-Date) - $start).TotalMinutes, $costNote, $extra) -ForegroundColor Green
+  Close-StageTab $entry ([string]$tab.terminal)   # D-048: its agent's memory is freed now, not when the run ends
   if ($stopInWait) { Check-Controls }   # D-042 (B4): STOP ended a quota wait: the relay stops now, status 'stopped'
 }
 # D-037: a stage running on an agent its task's chain doesn't name is flagged (status.json, stats, night report) and
@@ -3847,6 +3964,7 @@ try {
   [IO.File]::WriteAllText($regPath, ($reg | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
 } catch {}
 Write-Host "`nRelay for '$name'" -ForegroundColor Cyan
+try { Close-OldRelayTabs } catch {}   # D-048: earlier finished relays' tabs for this project
 # D-042: one line per plan (subscriptions.json + live numbers, with their age), at the start of every relay.
 try { Refresh-PlanData; foreach ($pl in (Plan-Lines)) { Write-Host "  plan: $pl" -ForegroundColor DarkCyan } } catch {}
 if ($script:daySkip) {
@@ -4288,6 +4406,7 @@ if ($Queue -or $Tasks.Trim()) {
   foreach ($t in $script:allTasks) { Write-Host ("  {0,-8} {1,-13} {2}" -f $t.id, $t.state, $t.title) -ForegroundColor $(if ($t.state -eq 'done') { 'Green' } else { 'Yellow' }) }
   Write-NightReport 'finished'
   Show-Summary
+  Close-OwnRelayTab $true   # D-048: an overnight or queue run leaves nothing running
   exit 0
 }
 
@@ -4304,3 +4423,4 @@ Notify-User "$name`: relay finished" $(if ($script:verdict -eq 'APPROVED') { "$(
 if ($script:verdict -eq 'APPROVED') { Write-Host "Verdict ($($script:judgeRole)): APPROVED" -ForegroundColor Green }
 elseif ($script:verdict) { Write-Host "Verdict ($($script:judgeRole)): CHANGES_REQUESTED after $round fix round(s). See .ai/HANDOFF.md to decide what's next." -ForegroundColor Yellow }
 Show-Summary
+Close-OwnRelayTab ([bool]$Overnight)   # D-048: an overnight run (also one made overnight) leaves nothing running
