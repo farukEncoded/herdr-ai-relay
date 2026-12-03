@@ -82,6 +82,7 @@ param(
   [string]$Switch = '',         # don't run a relay: change agent/model/effort for the running relay's next stage(s)
   [string]$SwitchScope = 'next',  # with -Switch: next = the next stage of each named role; run = the rest of the run
   [switch]$Explain,             # don't run a relay: print what each role would get (agent, model, effort) and why
+  [switch]$Cleanup,             # don't run a relay: close this project's finished relay tabs and orphaned stage processes
   [switch]$InHerdrTab   # internal: set when the relay relaunched itself into its own Herdr tab
 )
 $ErrorActionPreference = 'Stop'
@@ -556,11 +557,18 @@ function Get-LiveRelay([string]$folder) {
   try { $s = Get-Content $p -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
   if ($s.state -notin @('running', 'waiting', 'paused')) { return $null }
   try { $age = ((Get-Date) - [datetime]$s.updated).TotalSeconds } catch { return $null }
-  if ($age -lt 90) { return $s } else { return $null }
+  if ($age -ge 90) { return $null }
+  # D-042 (B4): a fresh heartbeat is not enough: the relay's own process must still run (2026-12-03: just after its
+  # pid was killed, 'relay cleanup' refused because status.json was under 90 s old).
+  if ($s.pid) { if (-not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { return $null } }
+  return $s
 }
-if ($Explain) { if (-not $Folder) { $Folder = (Get-Location).Path }; if (-not $Goal) { $Goal = 'explain' } }
-if (-not $InHerdrTab -and -not $Explain) {
+if ($Explain -or $Cleanup) { if (-not $Folder) { $Folder = (Get-Location).Path }; if (-not $Goal) { $Goal = 'explain' } }
+if (-not $InHerdrTab -and -not $Explain -and -not $Cleanup) {
   $agent = Get-AgentAncestor
+  # D-037: started in a Herdr terminal that sits in no visible tab (e.g. 'hc run --bg' from an agent): nobody sees it,
+  # and it dies when its space is closed (2026-11-27 01:48). Relaunch into the project's visible 'AI Relay' tab too.
+  if (-not $agent -and $env:HC_TERMINAL_ID -and -not (Get-TerminalSpace $env:HC_TERMINAL_ID)) { $agent = "a background Herdr terminal ($($env:HC_TERMINAL_ID), e.g. hc run --bg)" }
   if ($agent) {
     if (-not $Folder -or -not $Goal) {
       throw "The relay was started by $agent without -Folder and -Goal. Pass both (it can't ask questions from inside an agent)."
@@ -845,7 +853,7 @@ $stopFile  = Join-Path $relayDir 'STOP'
 $pauseFile = Join-Path $relayDir 'PAUSE'
 $overnightFile = Join-Path $relayDir 'OVERNIGHT'   # "Make overnight" (panel button / 'relay overnight')
 $switchFile = Join-Path $relayDir 'SWITCH.json'    # 'relay switch' (D-034)
-if (-not $Explain) {   # -Explain only reads: it must not disturb a relay that is running here
+if (-not $Explain -and -not $Cleanup) {   # -Explain/-Cleanup must not disturb a relay that is running here
   $liveRelay = Get-LiveRelay $Folder
   if ($liveRelay) {
     throw "A relay is already running for $(Split-Path $Folder -Leaf) (stage $($liveRelay.stage), terminal $($liveRelay.relayTerminal)). Stop it first (AI Project panel: Stop), switch it with -MakeOvernight, or change its next stage with 'relay switch'."
@@ -876,6 +884,7 @@ function Show-Summary {
 # Codex: its session files (~/.codex/sessions/.../rollout-*.jsonl) carry token counts and plan limits.
 # Antigravity: keeps no usage numbers on disk, so none are shown.
 $script:usageDir = Join-Path $PSScriptRoot 'usage'
+$script:ocStage = Join-Path $PSScriptRoot 'bin\opencode-stage.ps1'   # OpenCode stages run through it (D-041)
 New-Item -ItemType Directory -Path (Join-Path $script:usageDir 'sessions') -Force | Out-Null
 $script:claudeSettings = Join-Path $script:usageDir 'claude-relay-settings.json'
 $slCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File ' + ((Join-Path $PSScriptRoot 'bin\claude-statusline.ps1') -replace '\\', '/')
@@ -920,20 +929,38 @@ function Codex-LastCount([string]$file) {
 }
 function Get-PlanUsage {
   $u = [ordered]@{}
+  # D-042: a number from before its window last reset (or older than the window itself) is unknown, not current
+  # (2026-12-03: Claude's numbers of 1 Dec, 5-hour reset long past, were shown as "5h 71%").
   $c = Read-Json (Join-Path $script:usageDir 'claude.json')
   if ($c -and $c.rate_limits) {
-    $u.claude = [ordered]@{ fiveHour = Limit-Of $c.rate_limits.five_hour; week = Limit-Of $c.rate_limits.seven_day; at = [string]$c.at }
+    $fh = Fresh-Window (Limit-Of $c.rate_limits.five_hour) $c.at 5
+    $u.claude = [ordered]@{ fiveHour = $fh; week = Fresh-Window (Limit-Of $c.rate_limits.seven_day) $c.at 168; at = [string]$c.at
+                            stale = (-not $fh); plan = (Plan-Name 'claude') }
   }
   foreach ($f in (Codex-Rollouts | Select-Object -First 3)) {
     $p = Codex-LastCount $f.FullName
     if ($p -and $p.rate_limits) {
-      $u.codex = [ordered]@{ fiveHour = Limit-Of $p.rate_limits.primary; week = Limit-Of $p.rate_limits.secondary
-                             plan = [string]$p.rate_limits.plan_type; at = [string]$p.at }
+      $fh = Fresh-Window (Limit-Of $p.rate_limits.primary) $p.at 5
+      $sp = Plan-Of 'codex'
+      $u.codex = [ordered]@{ fiveHour = $fh; week = Fresh-Window (Limit-Of $p.rate_limits.secondary) $p.at 168
+                             plan = $(if ($sp -and $sp.plan) { [string]$sp.plan } else { [string]$p.rate_limits.plan_type })
+                             detectedPlan = [string]$p.rate_limits.plan_type; at = [string]$p.at; stale = (-not $fh) }
       break
     }
   }
-  $u.antigravity = $null   # not recorded by Antigravity
+  # Antigravity (D-037): its own /usage per model group (Gemini; Claude and GPT), cached 5 min.
+  $u.antigravity = $null
+  try { $a = Get-AgyUsage; if ($a -and $a.groups) { $u.antigravity = [ordered]@{ at = [string]$a.at; gemini = $a.groups.gemini; other = $a.groups.other } } } catch {}
   return $u
+}
+# A window reading { used; resets } that still says something now, else $null: read within $maxHours, and its reset
+# time (if known) not passed yet.
+function Fresh-Window($w, $at, [double]$maxHours) {
+  if (-not $w) { return $null }
+  $t = $null; try { $t = [datetime]$at } catch {}
+  if (-not $t -or ((Get-Date) - $t).TotalHours -ge $maxHours) { return $null }
+  if ($w.resets) { try { if ([datetime]$w.resets -le (Get-Date)) { return $null } } catch {} }
+  return $w
 }
 # Tokens (and cost for Claude) used by one stage so far, or $null if unknown.
 function Stage-Usage($h) {
@@ -989,25 +1016,114 @@ function Model-Short([string]$agent, [string]$text) {
   foreach ($k in $script:modelNames[$agent].Keys) { if ($t.Contains($k)) { return $k } }
   return ''
 }
-# Which quota a model uses: Antigravity's Gemini models share one; Claude's and Codex's limits cover all their models.
+# Antigravity's model groups share a quota each: 'gemini' (Hydrogen, Flash) and 'other' (its Claude and GPT models).
+# They reset on different schedules (2026-11-27: Gemini 5 h + weekly; Claude/GPT weekly only).
+function Agy-Group([string]$short) { if ($short -in @('hydrogen', 'flash', '')) { return 'gemini' } else { return 'other' } }
+# The model an Antigravity session runs, from its status line ("auto - Gemini 4 Hydrogen - high - ...", dot-separated), or ''.
+function Agy-ScreenModel([string]$screen) {
+  $f = [regex]::Matches([string]$screen, '(?m)(?:auto|accept-edits|plan|default)\s+\S{1,2}\s+([^\r\n]+?)\s*(?:\S{1,2}\s+(?:low|medium|high|xhigh|max))?\s*$') | Select-Object -Last 1
+  if (-not $f) { return '' }
+  # Only the model part (before the next separator), so "1 task(s)" or "/tasks" can't be read as a model.
+  return (Model-Short 'antigravity' (($f.Groups[1].Value -split '\s+[^\w\s.()-]\s+')[0]))
+}
+$script:stageWait = ''   # set while a stage waits for quota: the panel shows it (D-037)
+$script:stageWaitMin = 0.0; $script:replWhy = @(); $script:menuNoted = @{}   # D-042: quota waits, why nobody took over, menus seen
+# Which quota a model uses: Antigravity per group (above); Claude's and Codex's limits cover all their models.
 function Quota-Key([string]$agent, [string]$short) {
-  if ($agent -eq 'antigravity') { if ($short -in @('hydrogen', 'flash', '')) { return 'antigravity/gemini' } else { return "antigravity/$short" } }
+  if ($agent -eq 'antigravity') { return "antigravity/$(Agy-Group $short)" }
   if ($agent -eq 'opencode') { return "opencode/$short" }   # OpenRouter: every model has its own limits
   return $agent
 }
-function Read-Quota {
+# usage/quota.json: key -> ISO time (reset known) or { until, unknown: true } (reset unknown: 'until' is only when to
+# look again, not a guessed reset). Read-Quota gives key -> datetime; Read-QuotaInfo also the unknown flag.
+function Read-QuotaInfo {
   $h = @{}
   $o = Read-Json $script:quotaFile
-  if ($o) { foreach ($p in $o.PSObject.Properties) { try { $h[$p.Name] = [datetime]$p.Value } catch {} } }
+  if ($o) {
+    foreach ($p in $o.PSObject.Properties) {
+      try {
+        if ($p.Value -is [string] -or $p.Value -is [datetime]) { $h[$p.Name] = @{ until = [datetime]$p.Value; unknown = $false } }
+        else { $h[$p.Name] = @{ until = [datetime]$p.Value.until; unknown = [bool]$p.Value.unknown } }
+      } catch {}
+    }
+  }
   return $h
 }
-function Set-Quota([string]$key, [datetime]$until) {
-  $h = Read-Quota; $h[$key] = $until
-  $o = [ordered]@{}; foreach ($k in $h.Keys) { if ($h[$k] -gt (Get-Date)) { $o[$k] = $h[$k].ToString('o') } }
+function Read-Quota { $h = @{}; $q = Read-QuotaInfo; foreach ($k in $q.Keys) { $h[$k] = $q[$k].until }; return $h }
+function Set-Quota([string]$key, [datetime]$until, [switch]$Unknown) {
+  $q = Read-QuotaInfo; $q[$key] = @{ until = $until; unknown = [bool]$Unknown }
+  Save-Quota $q
+}
+function Clear-Quota([string]$key) { $q = Read-QuotaInfo; if ($q.ContainsKey($key)) { $q.Remove($key); Save-Quota $q; return $true }; return $false }
+function Save-Quota($q) {
+  $o = [ordered]@{}
+  foreach ($k in $q.Keys) {
+    if ($q[$k].until -le (Get-Date)) { continue }
+    $o[$k] = $(if ($q[$k].unknown) { [ordered]@{ until = $q[$k].until.ToString('o'); unknown = $true } } else { $q[$k].until.ToString('o') })
+  }
   try { [IO.File]::WriteAllText($script:quotaFile, ($o | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false))) } catch {}
 }
-# When a quota is back, or $null if it isn't out.
+# Antigravity's real quota (D-037): 'agy -p /usage' (~9 s, no model call) prints per group the 5-hour and weekly share
+# left with their reset times. Cached in usage/antigravity.json for 5 minutes, shared by every relay and the refresher.
+# Returns { at; groups: { gemini|other: { fiveHour|week: { used; resets } | { disabled } } } } or $null.
+function Get-AgyUsage([switch]$Fresh) {
+  $p = Join-Path $script:usageDir 'antigravity.json'
+  $c = Read-Json $p
+  if (-not $Fresh -and $c -and $c.at -and ((Get-Date) - [datetime]$c.at).TotalMinutes -lt 5) { return $c }
+  $exe = if ($agy) { $agy } else { (Get-Command agy -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+  if (-not $exe) { return $c }
+  try {
+    $r = Invoke-Native $exe @('-p', '/usage', '--print-timeout', '45s') 60
+    $g = Parse-AgyUsage $r.Out
+    if ($g.Count) {
+      $c = [ordered]@{ at = (Get-Date).ToString('o'); groups = $g }
+      [IO.File]::WriteAllText($p, ($c | ConvertTo-Json -Depth 5 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+      return (Read-Json $p)
+    }
+  } catch {}
+  return $c
+}
+# "Gemini Models<TAB>Five Hour Limit Remaining<TAB>97%<TAB>2026-11-27T13:47:33Z" -> groups.gemini.fiveHour = { used 3; resets }
+function Parse-AgyUsage([string]$text) {
+  $g = [ordered]@{}
+  foreach ($line in ([string]$text -split "`r?`n")) {
+    $f = @($line -split "`t" | ForEach-Object { $_.Trim() })
+    if ($f.Count -lt 3) { continue }
+    $grp = if ($f[0] -match '(?i)gemini') { 'gemini' } elseif ($f[0] -match '(?i)claude|gpt') { 'other' } else { continue }
+    $win = if ($f[1] -match '(?i)week') { 'week' } elseif ($f[1] -match '(?i)five|5') { 'fiveHour' } else { continue }
+    if (-not $g.Contains($grp)) { $g[$grp] = [ordered]@{} }
+    if ($f[2] -match '(\d+(?:\.\d+)?)\s*%') {
+      $res = ''
+      if ($f.Count -ge 4 -and $f[3]) { try { $res = ([DateTimeOffset]::Parse($f[3])).LocalDateTime.ToString('o') } catch {} }
+      $g[$grp][$win] = [ordered]@{ used = [math]::Round(100 - [double]$Matches[1], 1); resets = $res }
+    } else { $g[$grp][$win] = [ordered]@{ disabled = $true } }
+  }
+  return $g
+}
+# Is an Antigravity group out, by its real quota? @{ known; out; until } (known = $false when no usable reading).
+function Agy-GroupState([string]$grp) {
+  $u = Get-AgyUsage
+  if (-not $u -or -not $u.groups -or -not $u.groups.PSObject.Properties[$grp] -or ((Get-Date) - [datetime]$u.at).TotalMinutes -gt 30) { return @{ known = $false; out = $false; until = $null } }
+  $until = $null
+  foreach ($w in $u.groups.$grp.PSObject.Properties) {
+    $v = $w.Value
+    if ($v.disabled -or $null -eq $v.used) { continue }
+    if ([double]$v.used -ge 99.5) { $r = if ($v.resets) { [datetime]$v.resets } else { (Get-Date).AddMinutes(30) }; if (-not $until -or $r -gt $until) { $until = $r } }
+  }
+  return @{ known = $true; out = [bool]$until -and $until -gt (Get-Date); until = $until }
+}
+# When a quota is back, or $null if it isn't out. Antigravity groups: its real quota decides when there is a reading
+# (a stale guessed mark is dropped then); without one, the mark in quota.json (an unknown reset is looked at again
+# after fallback.unknownResetRecheckMinutes).
 function Quota-Out([string]$key) {
+  if ($key -like 'antigravity/*') {
+    $s = Agy-GroupState ($key.Substring(12))
+    if ($s.known) {
+      if ($s.out) { return $s.until }
+      [void](Clear-Quota $key)
+      return $null
+    }
+  }
   $u = (Read-Quota)[$key]
   if ($u -and $u -gt (Get-Date)) { return $u }
   return $null
@@ -1031,8 +1147,149 @@ function Plan-UsedPercent([string]$agent) {
   if (-not $v) { return -1 }
   return [double](@($v.fiveHour, $v.week) | Where-Object { $_ } | ForEach-Object { $_.used } | Measure-Object -Maximum).Maximum
 }
+# ---------- D-042: what each subscription includes (subscriptions.json), detected and checked ----------
+# The user's plans: per vendor the plan name, the models it includes (left out = all of that agent's models), which
+# models share one quota (groups), its windows and when it was last confirmed. Edited by the user; on top the relay
+# detects: agy /usage lists only the quota groups the plan has (3 Dec 2026: Gemini only), Codex names its plan type.
+# A model the plan doesn't include is never picked, and chains that name one are flagged (relay explain, queue start).
+$script:subs = $null; $script:subsAt = [datetime]::MinValue; $script:subsFile = ''
+function Get-Subscriptions {
+  if (-not $script:subsFile) { $script:subsFile = Join-Path (Split-Path $script:usageDir -Parent) 'subscriptions.json' }
+  if (-not (Test-Path -LiteralPath $script:subsFile)) { $script:subs = $null; return $null }
+  $t = (Get-Item -LiteralPath $script:subsFile).LastWriteTime
+  if ($script:subs -and $t -eq $script:subsAt) { return $script:subs }
+  try { $script:subs = ([IO.File]::ReadAllText($script:subsFile)) | ConvertFrom-Json; $script:subsAt = $t }
+  catch { Write-Host "  subscriptions.json can't be read ($($_.Exception.Message)); plans are not checked." -ForegroundColor DarkYellow; $script:subs = $null }
+  return $script:subs
+}
+function Plan-Of([string]$agent) { $s = Get-Subscriptions; if ($s -and $s.PSObject.Properties[$agent] -and $s.$agent) { return $s.$agent }; return $null }
+# The plan's name: subscriptions.json, else what was detected (Codex's plan type), else ''.
+function Plan-Name([string]$agent) {
+  $p = Plan-Of $agent
+  if ($p -and $p.plan) { return [string]$p.plan }
+  if ($agent -eq 'codex' -and $script:usage -and $script:usage.codex -and $script:usage.codex.detectedPlan) {
+    $d = [string]$script:usage.codex.detectedPlan; return $d.Substring(0, 1).ToUpper() + $d.Substring(1)
+  }
+  return ''
+}
+function Agy-GroupName([string]$g) { if ($g -eq 'gemini') { return 'Gemini' } else { return 'Claude/GPT' } }
+# Is this model on the user's plan? '' = yes (or not known), else why not. $short = the relay's short name (sol,
+# hydrogen, ...). Antigravity also: a model whose quota group agy /usage no longer lists (its cached reading, under a day old).
+function Model-OnPlan([string]$agent, [string]$short) {
+  $short = ([string]$short).ToLower()
+  if (-not $short -or $agent -notin @('claude', 'codex', 'antigravity')) { return '' }
+  $p = Plan-Of $agent
+  $pn = Plan-Name $agent
+  if ($p -and $p.PSObject.Properties['models'] -and @($p.models).Count) {
+    $ok = @($p.models | ForEach-Object { ([string]$_).ToLower() })
+    if ($short -notin $ok) { return "$agent $short is not on your $(if ($pn) { "$pn " })plan (subscriptions.json$(if ($p.confirmed) { ", confirmed $($p.confirmed)" }): $($ok -join ', '))" }
+  }
+  if ($agent -eq 'antigravity') {
+    try {
+      $u = Read-Json (Join-Path $script:usageDir 'antigravity.json')
+      if ($u -and $u.groups -and $u.at -and ((Get-Date) - [datetime]$u.at).TotalHours -lt 24) {
+        $g = Agy-Group $short
+        if (-not $u.groups.PSObject.Properties[$g] -or $null -eq $u.groups.$g) {
+          return "Antigravity $short is not on your plan: agy /usage ($(([datetime]$u.at).ToString('dd MMM HH:mm'))) lists no $(Agy-GroupName $g) quota"
+        }
+      }
+    } catch {}
+  }
+  return ''
+}
+# Fresh numbers when a stage starts (D-042): Antigravity's /usage again if over 10 minutes old; Claude and Codex are
+# read again from their files on next use.
+function Refresh-PlanData {
+  try {
+    $a = Read-Json (Join-Path $script:usageDir 'antigravity.json')
+    if (-not $a -or -not $a.at -or ((Get-Date) - [datetime]$a.at).TotalMinutes -ge 10) { [void](Get-AgyUsage -Fresh) }
+  } catch {}
+  $script:usageAt = [datetime]::MinValue
+}
+function Age-Text($at) {
+  $t = $null; try { $t = [datetime]$at } catch {}
+  if (-not $t) { return 'age unknown' }
+  $m = ((Get-Date) - $t).TotalMinutes
+  if ($m -lt 2) { return 'now' }
+  if ($m -lt 90) { return "$([int]$m) min old" }
+  if ($m -lt 36 * 60) { return "$([int][math]::Round($m / 60)) h old" }
+  return "from $($t.ToString('d MMM HH:mm'))"
+}
+function Win-Text($w) { if (-not $w) { return '?%' }; if ($w.disabled) { return 'n/a' }; return "$([int][math]::Round([double]$w.used))%" }
+# One line per vendor (pre-flight, relay start, relay explain): its plan, each window's use, and how old the numbers are.
+function Vendor-Text([string]$a, $u) {
+  $pn = Plan-Name $a
+  $name = (@{ claude = 'Claude'; codex = 'Codex'; antigravity = 'Antigravity' })[$a] + $(if ($pn) { " $pn" } else { '' })
+  if ($a -eq 'antigravity') {
+    $v = $u.antigravity
+    if (-not $v) { return "$name`: no reading (agy /usage gave nothing)" }
+    $parts = @(); $missing = @()
+    foreach ($g in @('gemini', 'other')) {
+      $x = $v.$g
+      if ($x) { $parts += "$(Agy-GroupName $g) 5h $(Win-Text $x.fiveHour), week $(Win-Text $x.week)" } else { $missing += "$(Agy-GroupName $g) models: not on this plan" }
+    }
+    return "$name`: $($parts -join '; ') ($(Age-Text $v.at))$(if ($missing.Count) { '; ' + ($missing -join '; ') })"
+  }
+  $v = $u.$a
+  if (-not $v) { return "$name`: no numbers yet (they come from its own sessions)" }
+  $wk = if ($v.week) { ", week $(Win-Text $v.week)" } else { '' }
+  if (-not $v.fiveHour) {
+    $since = try { ([datetime]$v.at).ToString('d MMM HH:mm') } catch { '?' }
+    return "$name`: 5h ?% (no data since $since)$wk"
+  }
+  $det = if ($a -eq 'codex' -and $v.detectedPlan -and $pn -and $v.detectedPlan -ne $pn.ToLower()) { "; Codex reports '$($v.detectedPlan)'" } else { '' }
+  return "$name`: 5h $(Win-Text $v.fiveHour)$wk ($(Age-Text $v.at))$det"
+}
+function Plan-Lines { $u = Get-PlanUsage; return @(@('claude', 'codex', 'antigravity') | ForEach-Object { Vendor-Text $_ $u }) }
+# A role's chain against the plans (D-042): errors (a model the plan doesn't include), warnings (every member draws on
+# one quota, so a fallback inside it can't help), and for a final chain ("!") a fallback from another vendor that has
+# quota now. $cands: Parse-Chain's candidates. Returns @{ errors; warnings; suggest }.
+function Test-ChainPlan($cands, [bool]$final, [string]$role) {
+  $err = @(); $warn = @(); $sugg = ''; $pools = @()
+  foreach ($c in @($cands)) {
+    $a = [string]$c.agent
+    if (-not $a -or $a -eq 'here') { continue }
+    $short = if ($a -eq 'antigravity') { Model-Short 'antigravity' $(if ($c.model) { [string]$c.model } else { $script:agyDefaultRaw }) }
+             elseif ($a -eq 'opencode') { [string]$c.model } elseif ($c.model) { Model-Short $a ([string]$c.model) } else { '' }
+    $why = Model-OnPlan $a $short
+    if ($why) { $err += "$(Format-Cand $c): $why" }
+    $pools += (Quota-Key $a $short)
+  }
+  $uniq = @($pools | Select-Object -Unique)
+  if ($pools.Count -ge 2 -and $uniq.Count -eq 1) { $warn += "every member of this chain draws on one quota ($($uniq[0])): when it runs out, nothing in the chain can take over" }
+  elseif ($final -and $pools.Count -eq 1) { $warn += "a final chain with one member ($($uniq[0])) has nothing to fall back on when its quota runs out" }
+  if ($final -and ($warn.Count -or $err.Count)) {
+    $u = $null; try { $u = Get-PlanUsage } catch {}
+    foreach ($a in @('codex', 'claude', 'antigravity')) {
+      $m = ''
+      if ($a -eq 'antigravity') {
+        $p = Plan-Of 'antigravity'
+        $m = if ($p -and $p.PSObject.Properties['models'] -and @($p.models).Count) { ([string]@($p.models)[0]).ToLower() } else { 'hydrogen' }
+      }
+      if ((Quota-Key $a $m) -in $uniq) { continue }
+      $cand = @{ agent = $a; model = $m; effort = '' }
+      if (-not (Candidate-Fits $cand $role)) { $sugg = "add $(Format-Cand $cand) at the end of the chain ($(Vendor-Text $a $u))"; break }
+    }
+  }
+  return @{ errors = $err; warnings = $warn; suggest = $sugg }
+}
+# Print the plan checks of every role's chain for one task (relay explain, queue start). Returns the error count.
+function Show-ChainPlanChecks($roles, [string]$indent = '  ') {
+  $n = 0
+  foreach ($stg in $roles) {
+    $s = Select-StageModel $stg
+    $cands = @(); try { $cands = Parse-Chain ([string]$s.chain) } catch {}   # (a list as one object: not @())
+    $chk = Test-ChainPlan $cands ([bool]$s.final) $stg.Role
+    foreach ($e in $chk.errors) { Write-Host "$indent$($stg.Role): PLAN ERROR $e" -ForegroundColor Red; $n++ }
+    foreach ($x in $chk.warnings) { Write-Host "$indent$($stg.Role): warning: $x" -ForegroundColor Yellow }
+    if ($chk.suggest) { Write-Host "$indent$($stg.Role): suggestion: $($chk.suggest)" -ForegroundColor DarkCyan }
+  }
+  return $n
+}
 # ---------- quota planner (D-029) ----------
 $script:fbMaxWait = [int](Fb-Of 'maxWaitMinutes' 30)
+# D-042 (B2): a stage waits for quota at most this long in all; then the chain is tried once more, else it ends (WIP).
+$script:quotaWaitMax = [int](Fb-Of 'quotaWaitMaxMinutes' 60)
 # 5-hour window of Claude/Codex: @{ used; resets } or $null.
 function Plan-5h([string]$agent) {
   if (-not $script:usage -or ((Get-Date) - $script:usageAt).TotalMinutes -ge 5) { $script:usage = Get-PlanUsage; $script:usageAt = Get-Date }
@@ -1043,6 +1300,9 @@ function Plan-5h([string]$agent) {
 # The share of Claude's 5-hour window this role may use: the reserve keeps the rest for the user's own Claude chats.
 function Claude-Cap([string]$role) {
   if ($role -eq $script:judgeRole) { return [double](Fb-Of 'judgeClaudePercent' 90) }
+  # D-042: the plan may set its own share (subscriptions.json claude.relayCapPercent, e.g. more on a bigger plan).
+  $p = Plan-Of 'claude'
+  if ($p -and $p.PSObject.Properties['relayCapPercent'] -and $null -ne $p.relayCapPercent) { return [double]$p.relayCapPercent }
   return [double](Fb-Of 'claudeReservePercent' 75)
 }
 # Typical 5-hour plan use of one stage of this agent and role (median of its last 10 recorded stages, else 10 %).
@@ -1146,8 +1406,16 @@ function Get-Outlook {
                          out = $(if (Agent-Out $a) { (Agent-Out $a).ToString('o') } else { '' }) }
   }
   $q = Read-Quota
-  $o.antigravity = @($q.Keys | Where-Object { $_ -like 'antigravity/*' -and $q[$_] -gt (Get-Date) } | Sort-Object |
-                     ForEach-Object { [ordered]@{ model = $_.Substring(12); until = $q[$_].ToString('o') } })
+  # Antigravity per model group (D-037): out only by its real quota (agy /usage) or, without a reading, by a mark the
+  # relay set; 'unknown' = the reset time isn't known and 'until' is only when it is looked at again.
+  $qi = Read-QuotaInfo
+  $o.antigravity = @(foreach ($grp in @('gemini', 'other')) {
+    $u = Quota-Out "antigravity/$grp"
+    if ($u) {
+      $st = Agy-GroupState $grp
+      [ordered]@{ model = $grp; until = $u.ToString('o'); unknown = (-not $st.known -and $qi.ContainsKey("antigravity/$grp") -and $qi["antigravity/$grp"].unknown) }
+    }
+  })
   $o.opencode = [ordered]@{ budget = $(try { OR-Budget } catch { $null })
                             out = @($q.Keys | Where-Object { $_ -like 'opencode/*' -and $q[$_] -gt (Get-Date) } | ForEach-Object { $_.Substring(9) }) }
   try {
@@ -1158,23 +1426,40 @@ function Get-Outlook {
   return $o
 }
 
-# Next Antigravity model with quota left that may do this role ('' = none).
+# Next Antigravity model with quota left that may do this role ('' = none). A final chain (D-037) limits it to the
+# Antigravity models that chain names.
 function Pick-AgyModel([string]$role) {
   $basic = @(Fb-Of 'basicModels' @('gpt-oss'))
   foreach ($m in @((Fb-Of 'models' $null).antigravity)) {
     $m = ([string]$m).ToLower()
     if (-not $script:modelNames['antigravity'].Contains($m)) { continue }
     if ($m -in $basic -and $role -ne 'tester') { continue }
+    if (Model-OnPlan 'antigravity' $m) { continue }   # D-042: not on the user's plan
+    if ($script:stageFinal -and $script:stageAgyAllowed.Count -and $m -notin $script:stageAgyAllowed) { continue }
     if (Quota-Out (Quota-Key 'antigravity' $m)) { continue }
     return $m
   }
   return ''
 }
-# Another agent that can take this role now: @{ agent; model } or $null.
+# Another agent that can take this role now: @{ agent; model; why } or $null. D-037: never an agent the project denies;
+# a project fallback list (.ai/relay-profile.json "fallback") replaces the global one; a final chain ("!") allows none.
 function Pick-Agent([string]$role, [string]$exclude) {
+  if ($script:stageFinal) { return $null }
+  $pp = Get-ProjectProfile
+  if ($pp -and $pp.PSObject.Properties['fallback'] -and @($pp.fallback).Count) {
+    foreach ($spec in @($pp.fallback)) {
+      $c = $null; try { $c = Parse-Spec ([string]$spec) } catch { continue }
+      if (-not $c.agent -or ($c.agent -eq $exclude -and $c.agent -ne 'opencode')) { continue }
+      if (Agent-Denied $c.agent) { continue }
+      $cand = @{ agent = $c.agent; model = $c.model; effort = $c.effort }
+      if (-not (Candidate-Fits $cand $role)) { return @{ agent = $c.agent; model = $c.model; why = "project fallback ($spec)" } }
+    }
+    return $null
+  }
   foreach ($a in @(Fb-Of 'agents' @('codex', 'claude', 'antigravity'))) {
     $a = ([string]$a).ToLower()
     if ($a -eq $exclude -or -not $script:agents.ContainsKey($a)) { continue }
+    if (Agent-Denied $a) { continue }
     if ($a -eq 'opencode') {
       if (-not (Get-Command opencode -ErrorAction SilentlyContinue)) { continue }
       $m = Pick-OpenCodeModel $role
@@ -1183,15 +1468,15 @@ function Pick-Agent([string]$role, [string]$exclude) {
     }
     if ($a -eq 'antigravity') {
       $def = Model-Short 'antigravity' $script:agyDefaultRaw
-      if (-not (Quota-Out (Quota-Key 'antigravity' $def))) { return @{ agent = $a; model = '' } }
+      if (-not (Model-OnPlan 'antigravity' $def) -and -not (Quota-Out (Quota-Key 'antigravity' $def))) { return @{ agent = $a; model = ''; why = 'global fallback (fallback.agents)' } }
       $m = Pick-AgyModel $role
-      if ($m) { return @{ agent = $a; model = $m } }
+      if ($m) { return @{ agent = $a; model = $m; why = 'global fallback (fallback.agents)' } }
       continue
     }
-    if (Agent-Fits $a $role) { return @{ agent = $a; model = '' } }   # plan left, Claude reserve, prediction (D-029)
+    if (Agent-Fits $a $role) { return @{ agent = $a; model = ''; why = 'global fallback (fallback.agents)' } }   # plan left, Claude reserve, prediction (D-029)
   }
   # Everyone is out (plans and the paid OpenRouter budget): free OpenRouter models for any role, flagged (D-029).
-  if (([string](Fb-Of 'allOut' 'free-models')) -eq 'free-models') {
+  if (([string](Fb-Of 'allOut' 'free-models')) -eq 'free-models' -and -not (Agent-Denied 'opencode')) {
     $m = Pick-FreeModel $role
     if ($m) { return @{ agent = 'opencode'; model = $m; lastResort = $true } }
   }
@@ -1295,6 +1580,14 @@ function Reset-Minutes([string]$agent, [string]$screen) {
   $m = [regex]::Matches($screen, '(?i)(?:resets?|try again) in\s*(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?|s)?)?)?\s*(?:(\d+)\s*s(?:ec(?:onds?|s)?)?)?') | Select-Object -Last 1
   if ($m -and ($m.Groups[1].Success -or $m.Groups[2].Success)) {
     return [int]$m.Groups[1].Value * 60 + [int]$m.Groups[2].Value + [int]([int]$m.Groups[3].Value -gt 0)
+  }
+  # D-042: a clock time ("try again at 9:05 PM", Claude's "resets 9pm"): the next time it is that time.
+  $a = [regex]::Matches($screen, '(?i)(?:try again|resets?)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b') | Select-Object -Last 1
+  if ($a) {
+    $h = [int]$a.Groups[1].Value % 12; if ($a.Groups[3].Value -match '(?i)p') { $h += 12 }
+    $t = (Get-Date).Date.AddHours($h).AddMinutes([int]('0' + $a.Groups[2].Value))
+    if ($t -le (Get-Date)) { $t = $t.AddDays(1) }
+    return [int][math]::Ceiling(($t - (Get-Date)).TotalMinutes)
   }
   if ($agent -in @('claude', 'codex')) {
     $script:usage = Get-PlanUsage; $script:usageAt = Get-Date
@@ -1478,6 +1771,35 @@ function Get-ProjectProfile {
   catch { Write-Host "  .ai/relay-profile.json can't be read ($($_.Exception.Message)); ignored." -ForegroundColor DarkYellow; return $null }
   return $script:projProfile
 }
+# Agents a project denies (D-037, .ai/relay-profile.json "deny"): { "codex": "except asset tasks" } | { "codex": true }
+# | { "codex": { "except": ["assets"] } } | ["codex"]. A denied agent is never chosen, from any level, fallback,
+# limit switch or takeover. Returns why ('' = allowed). The kind is the stage's task kind (its Labels line; an older
+# task without labels counts as an asset task when its title is about images, icons, logos and the like).
+$script:stageTask = $null; $script:stageFinal = $false; $script:stageAgyAllowed = @()
+function Agent-Denied([string]$agent) {
+  $pp = Get-ProjectProfile
+  if (-not $agent -or -not $pp -or -not $pp.PSObject.Properties['deny'] -or $null -eq $pp.deny) { return '' }
+  $d = $pp.deny; $rule = $null
+  if ($d -is [array] -or $d -is [string]) { if (@($d) -contains $agent) { $rule = $true } }
+  elseif ($d.PSObject.Properties[$agent]) { $rule = $d.$agent }
+  if ($null -eq $rule -or $rule -eq $false) { return '' }
+  $except = @()
+  if ($rule -is [string]) {
+    if ($rule -match '(?i)except\s+(.+)$') {
+      $txt = $Matches[1].ToLower()
+      $kinds = Sel-Of 'kinds' $null
+      if ($kinds) { foreach ($k in @($kinds.PSObject.Properties.Name | Where-Object { -not $_.StartsWith('_') })) { if ($txt -match "\b$([regex]::Escape($k.TrimEnd('s')))s?\b") { $except += $k } } }
+    }
+  } elseif ($rule -isnot [bool] -and $rule.PSObject.Properties['except']) { $except = @($rule.except | ForEach-Object { ([string]$_).ToLower() }) }
+  if ($except.Count) {
+    $ti = $script:stageTask
+    $kind = if ($ti -and $ti.labels -and $ti.labels.kind) { [string]$ti.labels.kind } else { '' }
+    if (-not $kind -and $ti -and $ti.head -match '(?i)\b(asset|image|icon|logo|illustration|favicon|photo|graphic|banner|og image|mockup)s?\b') { $kind = 'assets' }
+    if ($kind -and $kind -in $except) { return '' }
+    return "$agent is denied by this project except for $($except -join '/') tasks (.ai/relay-profile.json)"
+  }
+  return "$agent is denied by this project (.ai/relay-profile.json)"
+}
 # A budget value: the project's (.ai/relay-profile.json "budget") before relay-defaults.json selection.budget.
 function Sel-Budget([string]$k, $d) {
   $pp = Get-ProjectProfile
@@ -1487,10 +1809,17 @@ function Sel-Budget([string]$k, $d) {
   return $d
 }
 # The task a stage works on: the queue's; else the one task the goal names; else the newest task file of this run.
+# D-042 (B6): never a guess from file times while a queue runs, and with several tasks named, the first one that isn't
+# done yet (a planner editing T-050 while T-049 runs must not make T-050 the "current" task).
 function Find-RunTask {
   if ($script:currentTask) { return $script:currentTask }
+  $run = @(@($script:queueList) | Where-Object { $_ -and $_.state -eq 'running' }) | Select-Object -First 1
+  if ($run) { return [string]$run.id }
   $ids = @([regex]::Matches([string]$goalText, '\bT-\d{2,4}\b') | ForEach-Object { $_.Value } | Select-Object -Unique)
   if ($ids.Count -eq 1 -and (Read-TaskInfo $Folder $ids[0])) { return $ids[0] }
+  if ($ids.Count -gt 1) {
+    foreach ($id in $ids) { $ti = Read-TaskInfo $Folder $id; if ($ti -and [string]$ti.status -notmatch '(?i)^\s*done') { return $id } }
+  }
   if (-not $script:relayStart) { return '' }
   $f = Get-ChildItem (Join-Path $Folder '.ai\tasks') -Filter 'T-*.md' -File -ErrorAction SilentlyContinue |
        Where-Object { $_.LastWriteTime -ge $script:relayStart } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -1617,15 +1946,21 @@ function OR-BudgetReason([string]$id, [string]$role) {
 # Does this candidate fit right now? '' = yes, else the reason.
 function Candidate-Fits($c, [string]$role) {
   $a = [string]$c.agent
+  $den = Agent-Denied $a
+  if ($den) { return $den }
   if ($a -eq 'here') { if ($HereTerminal) { return '' } else { return 'no -HereTerminal for this relay' } }
   if (-not (Agent-Installed $a)) { return "$a is not installed" }
   if ($a -in @('claude', 'codex')) {
+    $np = Model-OnPlan $a $(if ($c.model) { Model-Short $a ([string]$c.model) } else { '' })
+    if ($np) { return $np }   # D-042
     if (Agent-Fits $a $role) { return '' }
     $w = Plan-5h $a
     return $(if ($w) { "$a is at $([int]$w.used) % of its 5-hour limit" } else { "$a is out of plan quota" })
   }
   if ($a -eq 'antigravity') {
     $short = Model-Short 'antigravity' $(if ($c.model) { $c.model } else { $script:agyDefaultRaw })
+    $np = Model-OnPlan 'antigravity' $short
+    if ($np) { return $np }   # D-042
     $out = Quota-Out (Quota-Key 'antigravity' $short)
     if ($out) { return "Antigravity $(if ($short) { $short } else { 'default model' }) is out until $($out.ToString('HH:mm'))" }
     return ''
@@ -1673,11 +2008,19 @@ function Select-StageModel($st) {
   $role = $st.Role
   $tid = Find-RunTask
   $ti = Read-TaskInfo $Folder $tid
+  $script:stageTask = $ti   # for the project's deny rules (D-037)
   $layers = Get-SelLayers $ti
   $teamRole = $script:teamRoles | Where-Object { $_.role -eq $role } | Select-Object -First 1
   $baseEff = if ($teamRole -and $teamRole.effort -ne 'default') { [string]$teamRole.effort } else { '' }
   $res = Resolve-Role $role $layers @{ agent = [string]$st.Agent; effort = $baseEff } (Sel-Of 'agentModels' $null)
   $cands = @($res.candidates); $info = @($res.notes)
+  # D-039: an agent the project denies is never part of a chain (2026-11-28: T-042's refiner chain still showed
+  # codex:sol from the kind matrix). Left out here, so it is neither shown nor used.
+  $den = @($cands | Where-Object { Agent-Denied $_.agent })
+  if ($den.Count) {
+    foreach ($c in $den) { $info += "left out $(Format-Cand $c): $(Agent-Denied $c.agent)" }
+    $cands = @($cands | Where-Object { -not (Agent-Denied $_.agent) })
+  }
   $isJudge = ($role -eq $script:judgeRole)
   $isOnce = [bool]($teamRole -and $teamRole.once)
   $script:selNoFree = $false
@@ -1766,13 +2109,17 @@ function Select-StageModel($st) {
       $cands = $ok
     }
   }
-  $pick = $null
+  # A final chain ("!") allows no fallback beyond itself (D-037); Antigravity's in-session switches stay within it too.
+  $script:stageFinal = [bool]@($cands | Where-Object { $_.final }).Count
+  $script:stageAgyAllowed = @($cands | Where-Object { $_.agent -eq 'antigravity' -and $_.model } | ForEach-Object { Model-Short 'antigravity' ([string]$_.model) } | Where-Object { $_ })
+  $pick = $null; $why = @()
   foreach ($c in $cands) {
-    $why = Candidate-Fits $c $role
-    if (-not $why) { $pick = $c; break }
-    $info += "skipped $(Format-Cand $c): $why"
+    $r = Candidate-Fits $c $role
+    if (-not $r) { $pick = $c; break }
+    $info += "skipped $(Format-Cand $c): $r"; $why += "$(Format-Cand $c): $r"
   }
-  if (-not $pick) { $pick = $cands[0]; if ($cands.Count -gt 1 -or $info.Count) { $info += "no candidate fits right now: starting $(Format-Cand $pick); the fallback rules take it from there" } }
+  $fits = [bool]$pick
+  if (-not $pick) { $pick = $cands[0] }
   try {
     $mid = @(Model-Args $pick.agent $pick.model)
     if ($mid.Count -and ([string]$mid[-1]).ToLower() -in $script:dominated) { $info += "$($mid[-1]) is outclassed on price or quality by a listed model (selection.dominated)" }
@@ -1782,6 +2129,8 @@ function Select-StageModel($st) {
   return @{ agent = [string]$pick.agent; model = [string]$pick.model; effort = [string]$pick.effort; source = $src
             sourceShort = "$($pick.agentFrom)/$(if ($pick.modelFrom) { $pick.modelFrom } else { 'default' })"
             info = $info; recheck = $recheck; task = $tid; profiles = $profs; explore = $explored
+            fits = $fits; whyNot = $why; final = $script:stageFinal
+            chainAgents = @($cands | ForEach-Object { [string]$_.agent } | Select-Object -Unique)
             labels = $(if ($lab) { $lab } else { @{ kind = ''; size = ''; risk = '' } })
             chain = (($cands | ForEach-Object { Format-Cand $_ }) -join ' | ') }
 }
@@ -1803,7 +2152,8 @@ function Write-StageStats($entry) {
       source = [string]$entry.source; recheck = [bool]$entry.recheck; testResult = [string]$entry.testResult
       stalled = [bool]$entry.stalled; free = [bool]$entry.free
       kind = [string]$entry.kind; size = [string]$entry.size; risk = [string]$entry.risk; projectType = [string]$entry.projectType
-      explore = [bool]$entry.explore; pool = (Quota-Key ([string]$entry.agent) (Model-Short ([string]$entry.agent) ([string]$entry.model)))
+      reason = [string]$entry.reason; outsideChain = [bool]$entry.outsideChain
+      explore = [bool]$entry.explore; pool =(Quota-Key ([string]$entry.agent) (Model-Short ([string]$entry.agent) ([string]$entry.model)))
       overnight = [bool]$Overnight }
     [IO.File]::AppendAllText((Join-Path $script:usageDir 'model-stats.jsonl'), (($row | ConvertTo-Json -Compress) + "`n"), (New-Object System.Text.UTF8Encoding($false)))
   } catch {}
@@ -1833,7 +2183,9 @@ function Write-Status([string]$state, $st = $null, [string]$label = '', [string]
       error    = $(if ($script:fatal) { [string]$script:fatal } else { '' })   # why it stopped, if an error ended it
       stage    = $script:n
       role     = $(if ($st) { $st.Role } else { '' })
-      agent    = $(if ($st) { $st.Agent } else { '' })
+      # D-042 (B7): the agent really running the stage (a refiner is started as 'claude' but may run on any agent).
+      agent    = $(if ($st) { $re = @($script:history | Where-Object { $_.state -eq 'running' -and $_.role -eq $st.Role }) | Select-Object -Last 1
+                              if ($re -and $re.agent) { [string]$re.agent } else { [string]$st.Agent } } else { '' })
       label    = $label
       terminal = $terminal
       round    = $script:round
@@ -1844,6 +2196,7 @@ function Write-Status([string]$state, $st = $null, [string]$label = '', [string]
       updated  = (Get-Date).ToString('o')
       relayStarted = $script:relayStart.ToString('o')
       relayTerminal = [string]$env:HC_TERMINAL_ID   # this relay's own Herdr tab: where its questions are answered
+      pid      = $PID                       # D-037: tools/usage-refresh.ps1 marks the relay 'lost' once this process is gone
       overnight = [bool]$script:Overnight
       permissionsSkipped = [bool]$script:skipPerms   # agents started without permission checks (overnight, or D-036)
       # Pause/Stop act between stages; until then the panel shows "pausing/stopping after this stage".
@@ -1970,13 +2323,15 @@ function Check-Controls {
   Read-Switches
   if (Test-Path $stopFile) {
     Write-Status 'stopped'; Write-Host "`nSTOP file found - relay stopped. Agents keep running in their tabs." -ForegroundColor Red
+    Close-RunTabs
     if (Get-Command Write-NightReport -ErrorAction SilentlyContinue) { Write-NightReport 'stopped by you' }
     Show-Summary; exit 2
   }
   if (Test-Path $pauseFile) {
     Write-Status 'paused'
     Write-Host "  PAUSED - delete $pauseFile to continue (or create STOP to end)." -ForegroundColor Magenta
-    while ((Test-Path $pauseFile) -and -not (Test-Path $stopFile)) { Start-Sleep -Seconds 5 }
+    # Keep the heartbeat while paused, or the panel shows a paused relay as "not responding" after a minute.
+    while ((Test-Path $pauseFile) -and -not (Test-Path $stopFile)) { Start-Sleep -Seconds 5; Write-Status 'paused' }
     if (Test-Path $stopFile) { Check-Controls }
     Write-Host '  resumed.' -ForegroundColor Magenta
     Write-Status 'running'
@@ -2053,13 +2408,291 @@ function Stop-StageLeftovers([string]$terminal, [datetime]$since) {
 function Reset-Watch {
   $script:watch = @{ last = ''; changed = Get-Date; checked = [datetime]::MinValue; nudges = 0; limit = $false; limitNudge = [datetime]::MinValue
                      qchecked = [datetime]::MinValue; seen = @{}; handled = $false; qlast = ''; limitSince = $null; asked = $false
-                     tick = Get-Date }
+                     tick = Get-Date; limitUntil = $null; resetText = ''; handoverAfter = $null; lastWhy = '' }
 }
 function Send-Agent([string]$terminal, [string]$text) {
+  $script:sentTo[$terminal] = $(if ($script:sentTo.ContainsKey($terminal)) { [int]$script:sentTo[$terminal] } else { 1 }) + 1
   $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
   [void](Invoke-Native $hcExe @('send', $terminal, $text, '--force') 120)
   Start-Sleep -Milliseconds 1500
   [void](Invoke-Native $hcExe @('keys', $terminal, 'enter') 30)   # Codex takes a pasted Enter as a newline
+}
+# Stop the agent of a stage the relay gives up on or hands to someone else, and make sure it really stopped (D-038).
+# One interrupt is not enough: Antigravity keeps its commands running as background tasks ("1 task(s)"), and on
+# 2026-11-27 an "interrupted" executor went on building and editing for an hour while the next tester worked on the
+# same task. So: interrupt, check; interrupt again, check; still working -> end the agent's process tree (the agent and
+# whatever it started: builds, tests, servers). The tab stays open with its history. Never your own session ('here').
+# Returns what was done, for the stage's record.
+function Stop-StageAgent([string]$terminal, [bool]$here = $false) {
+  if (-not $terminal) { return 'no terminal' }
+  if ($here) { Stop-Agent $terminal; return 'interrupted (your own session is never ended)' }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $look = {
+    $g = $null; $scr = ''
+    try { $g = (Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json } catch {}
+    try { $scr = ((Invoke-Native $hcExe @('read', $terminal, '--lines', '30') 60).Out -replace '\s+', ' ').Trim() } catch {}
+    @{ state = [string]$g.status.state; root = $(if ($g -and $g.pid) { [int]$g.pid } else { 0 })
+       fg = $(if ($g -and $g.foreground) { [int]$g.foreground.pid } else { 0 }); screen = $scr }
+  }
+  for ($attempt = 1; $attempt -le 2; $attempt++) {
+    Stop-Agent $terminal
+    $prev = & $look; $quiet = 0
+    for ($k = 0; $k -lt 5; $k++) {
+      Start-Sleep -Seconds 3
+      $now = & $look
+      # Stopped: the agent no longer reports "working" and its screen stopped changing.
+      if ($now.state -ne 'working' -and $now.screen -eq $prev.screen) { $quiet++ } else { $quiet = 0 }
+      $prev = $now
+      if ($quiet -ge 2) { return $(if ($attempt -eq 1) { 'interrupted' } else { 'interrupted (needed a second interrupt)' }) }
+    }
+  }
+  # Still busy after two interrupts: end the agent and everything it started. The agent runs under the tab's shell
+  # (powershell -NoExit -Command & agent ...): end every process tree below that shell, so the tab and its history
+  # stay. (Herdr's "foreground" can be a grandchild such as a build, which would leave the agent itself running.)
+  $now = & $look
+  $targets = @()
+  if ($now.root) { $targets = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($now.root)" -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.ProcessId }) }
+  if (-not $targets.Count -and $now.fg) { $targets = @($now.fg) }
+  if (-not $targets.Count) { return 'interrupted, but it still looks busy and its process is unknown: check its tab' }
+  $ended = @(); $failed = @()
+  foreach ($id in $targets) {
+    $r = Invoke-Native 'taskkill.exe' @('/pid', "$id", '/t', '/f') 30
+    if ($r.Code -eq 0) { $ended += $id } else { $failed += "$id ($($r.Err.Trim()))" }
+  }
+  if (-not $failed.Count) { return "it kept working after two interrupts: ended the agent and what it started (pid $($ended -join ', '))" }
+  return "it kept working after two interrupts; ended pid $($ended -join ', '), could not end $($failed -join ', '): check its tab"
+}
+# ---------- D-039: a stage the relay abandons is killed, its work kept, the next stage told ----------
+# 2026-11-28 (a client project, run E): a timed-out Antigravity executor kept editing postbuild.mjs and layout.tsx for 9 hours
+# next to later stages. Interrupting (even twice) is not enough for an abandoned stage: it is ended for good.
+# The project's git state when a stage starts (porcelain lines), to tell the stage's own changes from older ones.
+function Get-Porcelain {
+  if (-not $script:gitExe) { return @() }
+  $r = Invoke-Native $script:gitExe @('-C', $Folder, 'status', '--porcelain', '-uall') 120
+  if ($r.Code -ne 0) { return @() }
+  return @($r.Out -split "`r?`n" | Where-Object { $_.Trim() })
+}
+# Files a stage changed and left uncommitted: entries that are new since the stage started, or files written since then.
+# Never .ai/relay/ (relay files) or anything git ignores.
+# D-042 (B5): a path that was already uncommitted when the stage started is never the stage's to commit, even when it
+# was written since: it may be another agent's or the user's (2026-12-02, a client project: WIP commit 7de628a took
+# web/qa files that were dirty before the relay started). Such paths stay in the working tree, untouched.
+function Porc-Path([string]$line) {
+  $p = $line.Substring(3).Trim('"')
+  if ($p -match ' -> ') { $p = ($p -split ' -> ')[-1].Trim('"') }
+  return $p
+}
+function Get-StagePaths([datetime]$since, $porc0) {
+  $was = @{}; foreach ($l in @($porc0)) { if ($l.Length -gt 3) { $was[(Porc-Path $l)] = $true } }
+  $paths = @()
+  foreach ($l in (Get-Porcelain)) {
+    $p = Porc-Path $l
+    if ($p -like '.ai/relay/*') { continue }
+    if (-not $was.ContainsKey($p)) { $paths += $p }
+  }
+  return @($paths | Select-Object -Unique)
+}
+# Anything that looks like a secret in these files (their text, up to 2 MB each): the reasons, or none.
+function Find-Secrets($paths) {
+  $why = @()
+  $nameRx = '(?i)(^|/)(\.env(\..*)?|.*\.pem|.*\.key|id_(rsa|ed25519|ecdsa)|credentials(\.json)?|.*\.pfx|.*\.p12)$'
+  $textRx = @(
+    @('a private key', '-----BEGIN [A-Z ]*PRIVATE KEY-----'), @('an AWS key', 'AKIA[0-9A-Z]{16}'),
+    @('an OpenAI/OpenRouter-style key', '\bsk-(or-v1-)?[A-Za-z0-9_\-]{20,}'), @('a GitHub token', '\bgh[pousr]_[A-Za-z0-9]{30,}'),
+    @('a Slack token', '\bxox[abposr]-[A-Za-z0-9\-]{10,}'), @('a Google API key', '\bAIza[0-9A-Za-z_\-]{35}'),
+    @('a password or secret assignment', '(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["''][^"''\s]{8,}["'']'))
+  foreach ($p in @($paths)) {
+    if ($p -match $nameRx) { $why += "$p (file name)"; continue }
+    $full = Join-Path $Folder ($p -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+    if ((Get-Item -LiteralPath $full).Length -gt 2MB) { continue }
+    $text = ''; try { $text = [IO.File]::ReadAllText($full) } catch { continue }
+    foreach ($t in $textRx) { if ($text -match $t[1]) { $why += "$p ($($t[0]))"; break } }
+  }
+  return ,$why
+}
+# Commit what an abandoned stage left uncommitted, as a WIP commit (secrets checked); if something looks like a secret,
+# commit nothing and list the files. Returns @{ hash; note; paths }.
+function Save-StageWork([int]$i, [string]$role, [string]$agent, [string]$why, [datetime]$since, $porc0) {
+  $paths = @(Get-StagePaths $since $porc0)
+  $pre = @(@($porc0) | Where-Object { $_.Length -gt 3 -and (Porc-Path $_) -notlike '.ai/relay/*' }).Count
+  $preNote = if ($pre) { "; $pre file(s) that were already uncommitted before the stage started are left as they were (not committed)" } else { '' }
+  if (-not $paths.Count) { return @{ hash = ''; note = "it left nothing uncommitted$preNote"; paths = @() } }
+  $sec = Find-Secrets $paths
+  if ($sec.Count) {
+    return @{ hash = ''; paths = $paths
+              note = "its $($paths.Count) uncommitted file(s) stay in the working tree, NOT committed: they may hold secrets ($(($sec | Select-Object -First 3) -join '; '))$preNote" }
+  }
+  $list = Join-Path $relayDir "stage-$i.paths.txt"
+  [IO.File]::WriteAllText($list, (($paths -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+  $null = Invoke-Native $script:gitExe @('-C', $Folder, 'add', "--pathspec-from-file=$list", '--') 120
+  $m = "WIP: stage $i ($role, $agent) $why [ai-relay]"
+  $r = Invoke-Native $script:gitExe @('-C', $Folder, 'commit', '--author=ai-relay <ai@localhost>', '-m', $m, "--pathspec-from-file=$list", '--') 120
+  if ($r.Code -ne 0) { return @{ hash = ''; paths = $paths; note = "committing its $($paths.Count) file(s) failed ($(($r.Err + $r.Out).Trim().Split("`n")[0])); they stay in the working tree$preNote" } }
+  $h = (Invoke-Native $script:gitExe @('-C', $Folder, 'rev-parse', '--short', 'HEAD') 30).Out.Trim()
+  return @{ hash = $h; paths = $paths; note = "its unfinished work ($($paths.Count) file(s)) is committed as $h '$m'$preNote" }
+}
+# End a stage's agent for good: one interrupt (a chance to stop cleanly), then its whole process tree and its terminal
+# (hc kill), then check nothing of it is left, including node/workerd/chrome it started for this project. Never your
+# own 'here' session (only interrupted). Returns @{ text; killed }.
+function End-Stage([string]$terminal, [bool]$here, [datetime]$since) {
+  if (-not $terminal) { return @{ text = 'no terminal'; killed = $false } }
+  if ($here) { Stop-Agent $terminal; return @{ text = 'interrupted (your own session is never ended)'; killed = $false } }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  Stop-Agent $terminal; Start-Sleep -Seconds 4
+  $root = 0; try { $root = [int](((Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json).pid) } catch {}
+  $all = @{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
+  $tree = @(); if ($root) { $q = @($root); while ($q.Count) { $x = $q[0]; $q = @($q | Select-Object -Skip 1); foreach ($p in $all.Values) { if ([int]$p.ParentProcessId -eq $x -and [int]$p.ProcessId -notin $tree) { $tree += [int]$p.ProcessId; $q += [int]$p.ProcessId } } } }
+  foreach ($id in $tree) { [void](Invoke-Native 'taskkill.exe' @('/pid', "$id", '/t', '/f') 30) }
+  [void](Invoke-Native $hcExe @('kill', $terminal) 30)
+  Start-Sleep -Seconds 2
+  # Anything this stage started for the project that isn't under a terminal any more (servers, builds, browsers).
+  $folderRx = [regex]::Escape($Folder.TrimEnd('\'))
+  $orph = @(Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -match '^(node|workerd|chrome|msedge|esbuild|wrangler|python|python3|bun|deno|java)\.exe$' -and
+    "$($_.CommandLine)" -match $folderRx -and $_.CreationDate -and $_.CreationDate -ge $since.AddSeconds(-30) -and -not $all.ContainsKey([int]$_.ParentProcessId) })
+  foreach ($p in $orph) { [void](Invoke-Native 'taskkill.exe' @('/pid', "$($p.ProcessId)", '/t', '/f') 30) }
+  Start-Sleep -Seconds 1
+  $left = @(@($tree) + @($orph | ForEach-Object { [int]$_.ProcessId }) | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+  if ($root -and (Get-Process -Id $root -ErrorAction SilentlyContinue)) { $left += $root }
+  $txt = "killed its agent and terminal ($(@($tree).Count) process(es)$(if ($orph.Count) { ", plus $($orph.Count) leftover node/workerd/chrome" }))"
+  if ($left.Count) { $txt += "; STILL RUNNING: pid $($left -join ', ') (check the tab)" }
+  return @{ text = $txt; killed = (-not $left.Count) }
+}
+# Abandon a stage (time limit, stuck, your "next stage", or handed over): end it, keep its work, tell the next stage.
+function Abandon-Stage($entry, [string]$terminal, [bool]$here, [int]$i, $st, [string]$why) {
+  $end = End-Stage $terminal $here $(if ($script:stagePorcAt) { $script:stagePorcAt } else { $script:stageStart })
+  $since = if ($script:stagePorcAt) { $script:stagePorcAt } else { $script:stageStart }
+  $save = if (-not $here) { Save-StageWork $i $st.Role ([string]$entry.agent) $why $since $script:stagePorc0 } else { @{ hash = ''; note = 'your own session: its work stays as it is'; paths = @() } }
+  $entry.killed = [bool]$end.killed; $entry.wip = [string]$save.hash
+  $entry.switches += "$(Get-Date -Format HH:mm) $why`: $($end.text); $($save.note)"
+  $script:carryNote = "Note: stage $i ($($st.Role), $($entry.agent)) was stopped because $why; $($save.note). Build on it rather than redoing it. "
+  return "$($end.text); $($save.note)"
+}
+$script:carryNote = ''; $script:stagePorc0 = @()
+# ---------- D-039: stage tabs: marked done, closed when the run ends, and 'relay cleanup' ----------
+# Messages the relay sent to each stage terminal (its task counts as 1): Herdr's "turn" counter above that means you
+# typed into the tab, and such a tab is kept open.
+$script:sentTo = @{}
+# The Herdr tab holding a terminal: @{ id; name; space } or $null.
+function Find-TabOf([string]$terminal) {
+  if (-not $terminal) { return $null }
+  try { $ls = Herdr @('ls') } catch { return $null }
+  foreach ($s in @($ls.spaces)) { foreach ($t in @($s.tabs)) { foreach ($x in @($t.terminals)) { if ([string]$x.terminal -eq $terminal) { return @{ id = [string]$t.id; name = [string]$t.name; space = [string]$s.id } } } } }
+  return $null
+}
+# A stage whose .done marker is in: its tab says so, whatever the agent's own task list shows (Herdr may still show
+# "working" for a background command; 2026-11-27 T-016 stage 1).
+function Mark-TabDone([string]$terminal, [int]$i, [string]$role, [string]$agent) {
+  $tab = Find-TabOf $terminal
+  if (-not $tab) { return }
+  try { [void](Herdr @('do', 'tab.rename', '--id', $tab.id, '--name', "$i $role - $agent (done)")) } catch {}
+}
+# D-041: a done stage whose agent doesn't end by itself (OpenCode stays open after --prompt; 2026-12-01, a client project: a done
+# tester's opencode.exe ran on next to a later stage in the same folder). bin/opencode-stage.ps1 normally quits OpenCode
+# a few seconds after the marker; this is the safety net: wait up to $waitSec for everything under the tab's shell to
+# end, then end what is left (the tab and its shell stay). Returns a note, or '' when it ended by itself.
+function End-DoneAgent([string]$terminal, [int]$waitSec) {
+  if (-not $terminal) { return '' }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $root = 0; try { $root = [int](((Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json).pid) } catch {}
+  if (-not $root) { return '' }
+  $kids = { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$root" -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^(conhost|OpenConsole)\.exe$' }) }
+  $until = (Get-Date).AddSeconds($waitSec)
+  $left = @(& $kids)   # @(): one CimInstance alone has no .Count in 5.1
+  while ($left.Count -and (Get-Date) -lt $until) { Start-Sleep -Seconds 2; $left = @(& $kids) }
+  if (-not $left.Count) { return '' }
+  $ended = @(); $failed = @()
+  foreach ($p in $left) {
+    $r = Invoke-Native 'taskkill.exe' @('/pid', "$($p.ProcessId)", '/t', '/f') 30
+    if ($r.Code -eq 0) { $ended += "$($p.Name) $($p.ProcessId)" } else { $failed += "$($p.Name) $($p.ProcessId)" }
+  }
+  $txt = "the agent was still running $waitSec s after the stage was done: ended $($ended -join ', ')"
+  if ($failed.Count) { $txt += "; could NOT end $($failed -join ', ') (check the tab)" }
+  Write-Host "  $txt." -ForegroundColor DarkYellow
+  return $txt
+}
+# Which of a run's stage tabs may close: finished stages ('done'), not your own session, and not a tab you typed into.
+# Returns @{ close = @(entries); keep = @("why") }. $turnOf: terminal -> Herdr turn count; $sent: terminal -> messages sent.
+function Select-DoneTabs($history, $turnOf, $sent) {
+  $close = @(); $keep = @()
+  foreach ($h in @($history)) {
+    if (-not $h.terminal -or $h.here) { continue }
+    if ($h.state -ne 'done') { $keep += "stage $($h.n) ($($h.state))"; continue }
+    $t = [string]$h.terminal
+    $mine = if ($sent.ContainsKey($t)) { [int]$sent[$t] } else { 1 }
+    if ($turnOf.ContainsKey($t) -and [int]$turnOf[$t] -gt $mine) { $keep += "stage $($h.n) (you typed into it)"; continue }
+    $close += $h
+  }
+  return @{ close = $close; keep = $keep }
+}
+# When a run finishes or is stopped: close its finished stage tabs (relay-defaults.json "closeDoneTabs", default on).
+function Close-RunTabs {
+  if (-not [bool](Default-Of 'closeDoneTabs' $true)) { return }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $turnOf = @{}
+  foreach ($h in @($script:history)) { if ($h.terminal) { try { $turnOf[[string]$h.terminal] = [int](((Invoke-Native $hcExe @('get', [string]$h.terminal, '--json') 30).Out | ConvertFrom-Json).turn) } catch {} } }
+  $pick = Select-DoneTabs $script:history $turnOf $script:sentTo
+  $closed = 0
+  foreach ($h in $pick.close) { $tab = Find-TabOf ([string]$h.terminal); if ($tab) { try { [void](Herdr @('do', 'tab.close', '--id', $tab.id, '--confirmed', 'true')); $closed++ } catch {} } }
+  if ($closed -or $pick.keep.Count) { Write-Host "  closed $closed finished stage tab(s)$(if ($pick.keep.Count) { "; kept $($pick.keep -join ', ')" })." -ForegroundColor DarkGray }
+}
+# 'relay cleanup' / -Cleanup: close a project's finished relay tabs and end its orphaned stage processes, in one safe
+# command (agents can't bulk-kill Herdr terminals themselves: Claude Code's safety check refuses it). Refuses while a
+# relay runs for the project. Prints what it did.
+function Invoke-RelayCleanup {
+  $live = Get-LiveRelay $Folder
+  if ($live) { Write-Host "A relay is running for $(Split-Path $Folder -Leaf) (stage $($live.stage)): stop it first (or wait for it to finish). Nothing closed." -ForegroundColor Yellow; return 1 }
+  # D-042 (B4): a relay whose process is gone (killed, tab closed) but whose status.json still says running/waiting/
+  # paused is marked stopped, so panels and scripts stop showing it as live.
+  $sf = Join-Path $Folder '.ai\relay\status.json'
+  try {
+    if (Test-Path $sf) {
+      $s = Get-Content $sf -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($s.state -in @('running', 'waiting', 'paused')) {
+        $was = [string]$s.state
+        $s.state = 'stopped'; $s.stopRequested = $false; $s.waiting = ''
+        $s.error = "the relay's process$(if ($s.pid) { " ($($s.pid))" }) had ended; marked stopped by relay cleanup at $((Get-Date).ToString('dd MMM HH:mm'))"
+        [IO.File]::WriteAllText($sf, ($s | ConvertTo-Json -Depth 12), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "  status.json said '$was' for a relay that is gone: marked stopped." -ForegroundColor DarkYellow
+      }
+    }
+  } catch { Write-Host "  couldn't update status.json ($($_.Exception.Message))." -ForegroundColor DarkGray }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $norm = { param($p) ([string]$p).Replace('/', '\').TrimEnd('\').ToLower() }
+  $proj = & $norm $Folder
+  $ls = Herdr @('ls')
+  $done = @(); $killed = @(); $kept = @()
+  foreach ($s in @($ls.spaces)) {
+    foreach ($t in @($s.tabs)) {
+      $isRelay = ([string]$t.name -match '^\d+ [a-z][a-z0-9-]* - [a-z]+' -or [string]$t.name -eq 'AI Relay')
+      if (-not $isRelay) { continue }
+      $terms = @($t.terminals | ForEach-Object { [string]$_.terminal })
+      $info = foreach ($x in $terms) { try { (Invoke-Native $hcExe @('get', $x, '--json') 30).Out | ConvertFrom-Json } catch {} }
+      $mine = @($info | Where-Object { $_ -and ((& $norm $_.cwd) -eq $proj -or (& $norm $_.cwd).StartsWith($proj + '\')) })
+      if (-not $mine.Count) { continue }
+      # A stage still working with no relay running is orphaned (a zombie writer): end it before closing the tab.
+      foreach ($x in $mine) {
+        if ([string]$x.status.state -eq 'working') {
+          $root = [int]$x.pid
+          if ($root) { Get-CimInstance Win32_Process -Filter "ParentProcessId=$root" -ErrorAction SilentlyContinue | ForEach-Object { [void](Invoke-Native 'taskkill.exe' @('/pid', "$($_.ProcessId)", '/t', '/f') 30) } }
+          $killed += "$($t.name) ($($x.address), was still working)"
+        }
+      }
+      try { [void](Herdr @('do', 'tab.close', '--id', [string]$t.id, '--confirmed', 'true')); $done += [string]$t.name } catch { $kept += "$($t.name) (close failed)" }
+    }
+  }
+  # Servers, builds and browsers started for this project that no terminal owns any more.
+  $folderRx = [regex]::Escape($Folder.TrimEnd('\'))
+  $all = @{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
+  $orph = @($all.Values | Where-Object { $_.Name -match '^(node|workerd|chrome|msedge|esbuild|wrangler|python|python3|bun|deno|java)\.exe$' -and "$($_.CommandLine)" -match $folderRx -and -not $all.ContainsKey([int]$_.ParentProcessId) })
+  foreach ($p in $orph) { [void](Invoke-Native 'taskkill.exe' @('/pid', "$($p.ProcessId)", '/t', '/f') 30); $killed += "$($p.Name) $($p.ProcessId) (orphan)" }
+  Write-Host "Cleanup for $(Split-Path $Folder -Leaf):" -ForegroundColor Cyan
+  Write-Host "  closed $($done.Count) relay tab(s)$(if ($done.Count) { ': ' + ($done -join '; ') })"
+  if ($killed.Count) { Write-Host "  ended: $($killed -join '; ')" -ForegroundColor Yellow }
+  if ($kept.Count) { Write-Host "  kept: $($kept -join '; ')" }
+  if (-not $done.Count -and -not $killed.Count) { Write-Host '  nothing to clean.' }
+  return 0
 }
 function Stop-Agent([string]$terminal) {
   $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
@@ -2111,9 +2744,9 @@ function Watch-Stage([string]$terminal, [string]$kind, [int]$i, $st, [string]$la
     $w.nudges++; $w.changed = Get-Date
     Write-Host "  stage $i shows no progress for $stall min: interrupting and nudging the agent." -ForegroundColor DarkYellow
     Stop-Agent $terminal; Start-Sleep -Seconds 3
-    Send-Agent $terminal ("You made no progress for $stall minutes (a command may be hanging, e.g. waiting on a server). " +
+    [void](Send-Nudge $terminal ("You made no progress for $stall minutes (a command may be hanging, e.g. waiting on a server). " +
       "Stop anything hanging, then finish your $($st.Role) work, do the end-of-session steps (clean up, STATE, HANDOFF, LOG, commit) " +
-      "and create .ai/relay/stage-$i.done as your last action.")
+      "and create .ai/relay/stage-$i.done as your last action.") $null $kind $i 'stall nudge')
   }
   return 'ok'
 }
@@ -2132,7 +2765,7 @@ function Notify-User([string]$title, [string]$body, [string]$level = 'warning', 
   } catch {}
 }
 # Everything needed to start one agent for one role: argv (+ Herdr --task args), and what to show as model/effort.
-function New-AgentLaunch([string]$agent, [string]$role, [string]$modelName, [string]$lvl, [string]$msg) {
+function New-AgentLaunch([string]$agent, [string]$role, [string]$modelName, [string]$lvl, [string]$msg, [int]$stage = 0) {
   $argv = [object[]]$script:agents[$agent]
   $modelArgs = @(Model-Args $agent $modelName)
   $argv = $argv + $modelArgs
@@ -2152,8 +2785,20 @@ function New-AgentLaunch([string]$agent, [string]$role, [string]$modelName, [str
       $sigText = 'opencode-cli/' + (([string]$modelArgs[-1]) -replace '^openrouter/', '')
       $msg = "Your protocol signature for this stage is exactly $sigText (it names the OpenRouter model you run on): use it in the LOG line, the commit message and the done file. " + $msg
     }
-    return @{ argv = ($argv + @('--prompt', $msg.Replace('"', "'"))); taskArgs = @(); session = ''
-              model = $(if ($modelArgs.Count) { ([string]$modelArgs[-1]) -replace '^openrouter/', '' } else { 'default' }); effort = 'default' }
+    $ocArgv = $argv + @('--prompt', $msg.Replace('"', "'"))
+    $ocModel = $(if ($modelArgs.Count) { ([string]$modelArgs[-1]) -replace '^openrouter/', '' } else { 'default' })
+    # D-041: through bin/opencode-stage.ps1, which reports OpenCode's state to Herdr (OSC 7501) and ends OpenCode once
+    # the stage's .done marker is in. Its settings go in a JSON file next to the marker (no quoting trouble in argv).
+    $wrapper = [string]$script:ocStage
+    if ($stage -gt 0 -and $wrapper -and (Test-Path -LiteralPath $wrapper) -and $script:relayDir) {
+      $cfgPath = Join-Path $script:relayDir "stage-$stage.opencode.json"
+      $cfg = [ordered]@{ exe = [string]$ocArgv[0]; args = @($ocArgv | Select-Object -Skip 1)
+                         done = (Join-Path $script:relayDir "stage-$stage.done"); graceSeconds = [int](Default-Of 'opencodeDoneGraceSeconds' 30)
+                         log = (Join-Path $script:relayDir "stage-$stage.opencode.log") }
+      [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+      $ocArgv = @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrapper, '-Config', $cfgPath)
+    }
+    return @{ argv = $ocArgv; taskArgs = @(); session = ''; model = $ocModel; effort = 'default' }
   }
   if ($lvl -and $lvl -ne 'default') {
     if ($agent -eq 'codex') { $argv = $argv + @('-c', "model_reasoning_effort=$lvl") }
@@ -2179,6 +2824,42 @@ function New-AgentLaunch([string]$agent, [string]$role, [string]$modelName, [str
 # Counted as a quota only when the agent stopped working and its last screen says so (an agent writing about
 # "rate limits" in its own code must not trigger it); Antigravity numbers each message (Error ID), so a message
 # that was already handled and is still on screen doesn't count twice.
+# Is the agent stopped at a quota or credit limit? (D-039: a pure decision, tested in tests/relay-stop.tests.ps1.)
+# $tail = the end of its screen; $hcState/$hcMsg = Herdr's status for the terminal; $screenChanged = since a minute ago;
+# $seen = Error IDs already handled; $limitActive = already waiting it out.
+# 2026-11-28 (a client project): Antigravity printed "Your AI credits balance is too low to continue" and Herdr reported
+# state "error" with that message, yet the relay did nothing for 25 minutes: the Error ID had been recorded as handled
+# in the very minute the screen still changed (so it counted as "working"), and the next minute the same message was
+# "old". Now: Herdr's own error state with such a message is a limit at once, and an Error ID only counts as handled
+# after the relay acted on it (the caller marks it).
+# D-042 (B1): $lines = the screen's lines. Limit lines are counted (lineCounts); with no new one since the relay last
+# acted (the counts in $seen under 'L:<line>'), an old message still on screen is no new limit - Codex shows no Error ID.
+function Test-QuotaSignal([string]$tail, [string]$hcState, [string]$hcMsg, [string]$kind, [bool]$screenChanged, $seen, [bool]$limitActive, [string[]]$lines = @()) {
+  # Seen 2026-11-25: Antigravity "Individual quota reached ... Resets in 2h45m" and "Your AI credits balance is too low".
+  $rx = '(?i)usage limit|limit reached|quota (reached|exceeded|exhausted)|out of (credits|usage|quota)|reached your .{0,30}limit|hit your .{0,30}limit|' +
+        '(credits?|credit balance|balance) (is )?too low|not enough (credits|quota)|insufficient (credits|quota|balance)'
+  # OpenRouter's errors as OpenCode shows them.
+  if ($kind -eq 'opencode') { $rx += '|rate limit exceeded|free-models-per-day|requires more credits|insufficient credits|payment required|key limit exceeded' }
+  $state = $hcState
+  # Herdr reports no state for OpenCode: "stopped" = the screen didn't change since the last check. Antigravity (D-037):
+  # Herdr may still say "working" while a quota error sits at its prompt, so an unchanged screen counts as stopped.
+  if ($kind -eq 'opencode' -and $screenChanged) { $state = 'working' }
+  if ($kind -eq 'antigravity') { if ($screenChanged) { $state = 'working' } elseif ($state -eq 'working') { $state = 'unchanged' } }
+  $errorNow = ($hcState -eq 'error') -and ([string]$hcMsg -match $rx)
+  $ids = @([regex]::Matches([string]$tail, 'Error ID:\s*([0-9A-Za-z\-]+)') | ForEach-Object { $_.Groups[1].Value })
+  $fresh = @($ids | Where-Object { -not $seen.ContainsKey($_) })
+  $isLimit = $errorNow -or (([string]$tail -match $rx) -and $state -ne 'working')
+  $lc = @{}
+  foreach ($l in @($lines)) { $t = ([string]$l -replace '\s+', ' ').Trim(); if ($t -and $t -match $rx) { $lc[$t] = 1 + [int]$lc[$t] } }
+  $freshLines = @($lc.Keys | Where-Object { $lc[$_] -gt [int]$seen["L:$_"] })
+  # A message the relay already acted on that is still on screen doesn't count twice (unless Herdr says error now).
+  if ($isLimit -and -not $errorNow -and -not $limitActive) {
+    if ($ids.Count -and -not $fresh.Count) { $isLimit = $false }
+    elseif (-not $ids.Count -and $lc.Count -and -not $freshLines.Count) { $isLimit = $false }
+  }
+  $credits = (("$tail $hcMsg") -match '(?i)credits?( balance)? (is )?too low|not enough credits|insufficient credits|out of credits|requires more credits')
+  return @{ isLimit = $isLimit; ids = $ids; state = $state; errorNow = $errorNow; credits = $credits; lineCounts = $lc }
+}
 function Check-StageQuota([string]$terminal, [string]$kind, $entry, $st, [int]$i, [string]$msg, [bool]$here) {
   $w = $script:watch
   if (((Get-Date) - $w.qchecked).TotalSeconds -lt 60 -or -not $terminal) { return $null }
@@ -2190,56 +2871,124 @@ function Check-StageQuota([string]$terminal, [string]$kind, $entry, $st, [int]$i
   catch { Write-Host "  (couldn't read the stage's screen this minute: $($_.Exception.Message))" -ForegroundColor DarkGray; return $null }
   $flat = ($screen -replace '\s+', ' ').Trim()
   $tail = if ($flat.Length -gt 700) { $flat.Substring($flat.Length - 700) } else { $flat }
-  $state = ''
-  try { $state = [string]((Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json).status.state } catch {}
-  # Seen 2026-11-25: Antigravity "Individual quota reached ... Resets in 2h45m" and "Your AI credits balance is too low".
-  $rx = '(?i)usage limit|limit reached|quota (reached|exceeded|exhausted)|out of (credits|usage|quota)|reached your .{0,30}limit|hit your .{0,30}limit|' +
-        '(credits?|credit balance|balance) (is )?too low|not enough (credits|quota)|insufficient (credits|quota|balance)'
-  $ids = @([regex]::Matches($tail, 'Error ID:\s*([0-9A-Za-z\-]+)') | ForEach-Object { $_.Groups[1].Value })
-  $fresh = @($ids | Where-Object { -not $w.seen.ContainsKey($_) })
-  foreach ($x in $ids) { $w.seen[$x] = $true }
-  # OpenRouter's errors as OpenCode shows them. Herdr reports no state for OpenCode, so for it "stopped" means the
-  # screen did not change since the last check a minute ago.
-  if ($kind -eq 'opencode') {
-    $rx += '|rate limit exceeded|free-models-per-day|requires more credits|insufficient credits|payment required|key limit exceeded'
-    if ($flat -ne $w.qlast) { $state = 'working' }
-  }
+  $hcState = ''; $hcMsg = ''
+  try { $hs = ((Invoke-Native $hcExe @('get', $terminal, '--json') 30).Out | ConvertFrom-Json).status; $hcState = [string]$hs.state; $hcMsg = [string]$hs.msg } catch {}
+  $agyCur = if ($kind -eq 'antigravity') { Agy-ScreenModel $screen } else { '' }
+  # D-042 (B1): the limit lines on screen are counted, so a message the relay already acted on that is still on screen
+  # is not read as a new limit (Codex has no Error IDs); one that scrolled away is forgotten.
+  $sig = Test-QuotaSignal $tail $hcState $hcMsg $kind ($flat -ne $w.qlast) $w.seen ([bool]$w.limit) @([string]$screen -split "`r?`n")
   $w.qlast = $flat
-  $isLimit = ($tail -match $rx) -and $state -ne 'working'
-  if ($isLimit -and $ids.Count -and -not $fresh.Count -and -not $w.limit) { $isLimit = $false }   # old, handled message
-  if (-not $isLimit) {
-    if ($w.limit) { $w.limit = $false; Write-Host '  plan limit over; the agent is working again.' -ForegroundColor Magenta }
-    $w.limitSince = $null
-    return $null
+  foreach ($k in @($w.seen.Keys | Where-Object { "$_".StartsWith('L:') })) {
+    $now = [int]$sig.lineCounts[$k.Substring(2)]
+    if ($now -lt [int]$w.seen[$k]) { if ($now) { $w.seen[$k] = $now } else { $w.seen.Remove($k) } }
   }
-  $capped = $false
-  if ($w.limit) {
-    # Already waiting it out. No wait lasts longer than maxWaitMinutes (D-029): then switch like a far-off reset.
-    if (-not $here -and $script:fbOn -and $w.limitSince -and ((Get-Date) - $w.limitSince).TotalMinutes -ge $script:fbMaxWait) {
-      Write-Host "  waited $($script:fbMaxWait) min for the quota: switching instead." -ForegroundColor Magenta
-      $w.limit = $false; $capped = $true
-    } else {
-      # Nudge every 30 min (the limit may have reset without the agent noticing).
-      if (((Get-Date) - $w.limitNudge).TotalMinutes -ge 30) {
-        $w.limitNudge = Get-Date; $w.changed = Get-Date
-        Send-Agent $terminal "Your usage limit should have reset by now. Please carry on with your $($st.Role) work, then finish the end-of-session steps and create .ai/relay/stage-$i.done."
-      }
-      return $null
+  $state = $sig.state; $isLimit = $sig.isLimit
+  if ($isLimit) {   # handled from here on (bug 2026-11-28: not before)
+    foreach ($x in $sig.ids) { $w.seen[$x] = $true }
+    foreach ($k in @($sig.lineCounts.Keys)) { $w.seen["L:$k"] = [int]$sig.lineCounts[$k] }
+  }
+  if ($kind -eq 'antigravity' -and $agyCur) {
+    # The stage's label follows the session's real model (e.g. you switched it with /model).
+    $was = Model-Short 'antigravity' $(if ($entry.model -and $entry.model -ne 'default') { [string]$entry.model } else { $script:agyDefaultRaw })
+    if ($was -ne $agyCur) {
+      $entry.model = $script:modelNames['antigravity'][$agyCur]
+      $entry.switches += "$(Get-Date -Format HH:mm) the session now runs $agyCur (switched in the session, not by the relay)"
+      Write-Host "  stage $i's Antigravity session now runs $agyCur." -ForegroundColor DarkCyan
+    }
+    # Working on a model again clears that group's out-mark (no stale "Out until" in the panel).
+    if (-not $isLimit -and $state -eq 'working') {
+      $key = Quota-Key 'antigravity' $agyCur
+      if ((Read-QuotaInfo).ContainsKey($key) -and (Clear-Quota $key)) { Write-Host "  Antigravity $agyCur answers again: its quota mark is cleared." -ForegroundColor DarkCyan }
     }
   }
+  if (-not $isLimit) {
+    if ($w.limit) { Write-Host '  plan limit over; the agent is working again.' -ForegroundColor Magenta }
+    Close-QuotaWait
+    return $null
+  }
+  if ($w.limit) {
+    # Already waiting. D-042 (B1): from here on fresh numbers decide, not the old limit text that stays on screen
+    # (2026-12-02/03: two nights lost ~11 h "waiting" on a Codex message while its 5-hour window was at 3 %).
+    # D-037: Antigravity's real quota per group (agy /usage) - the same group back = "continue", another group =
+    # switch the session to it first.
+    if ($kind -eq 'antigravity' -and -not $here) {
+      $alt = Pick-AgyModel $st.Role
+      if ($alt) {
+        $curNow = if ($agyCur) { $agyCur } else { Model-Short 'antigravity' ([string]$entry.model) }
+        $ok = ($alt -eq $curNow) -or ((Agy-Group $alt) -eq (Agy-Group $curNow)) -or (Switch-AgyModel $terminal $alt)
+        if ($ok) {
+          if ((Agy-Group $alt) -ne (Agy-Group $curNow)) { $entry.model = $script:modelNames['antigravity'][$alt]; $entry.switches += "$(Get-Date -Format HH:mm) quota back on ${alt}: switched the session to it" }
+          if (Send-Nudge $terminal "Quota is available again (model: $alt). Carry on with your $($st.Role) work exactly where you stopped, then finish every end-of-session step and create .ai/relay/stage-$i.done." $entry $kind $i 'quota back') {
+            Write-Host "  Antigravity has quota again ($alt): told the session to carry on." -ForegroundColor Magenta
+            Close-QuotaWait; $w.changed = Get-Date
+          }
+          return $null
+        }
+      }
+    }
+    if ($kind -in @('claude', 'codex')) {
+      $script:usage = Get-PlanUsage; $script:usageAt = Get-Date
+      $ls = Limit-StateNow $kind $w.limitSince $w.limitUntil $script:usage
+      if ($ls -eq 'over' -and ((Get-Date) - $w.limitNudge).TotalMinutes -ge 5) {
+        $w.limitNudge = Get-Date
+        if (Send-Nudge $terminal "Your usage limit has reset. Please carry on with your $($st.Role) work, then finish the end-of-session steps and create .ai/relay/stage-$i.done." $entry $kind $i 'limit over') {
+          Write-Host "  $kind's plan numbers show quota again: told the agent to carry on." -ForegroundColor Magenta
+          $w.changed = Get-Date
+        }
+        return $null
+      }
+    }
+    # Another member of the stage's own chain (also of a final chain), else an allowed fallback, with quota takes the
+    # stage now. A reset that was due soon is waited out first, up to maxWaitMinutes (D-029).
+    if (-not $here -and $script:fbOn -and $w.handoverAfter -and (Get-Date) -ge $w.handoverAfter) {
+      $p = Pick-Replacement $st $entry $false
+      if ($p) { return (Start-Takeover $terminal $kind $entry $st $i $msg $p "its plan quota ran out ($($w.resetText)) and $($p.agent) has quota") }
+      $w.handoverAfter = Get-Date   # from now on tried every minute
+      $why = $script:replWhy -join '; '
+      if ($why -ne $w.lastWhy) { $w.lastWhy = $why; Write-Host "  still waiting for quota: nobody can take the stage now ($why)." -ForegroundColor Magenta }
+    }
+    # A reminder every 30 min (the limit may have reset without the agent noticing), never typed into a menu.
+    if (((Get-Date) - $w.limitNudge).TotalMinutes -ge 30) {
+      $w.limitNudge = Get-Date
+      if (Send-Nudge $terminal "Your usage limit should have reset by now. Please carry on with your $($st.Role) work, then finish the end-of-session steps and create .ai/relay/stage-$i.done." $entry $kind $i 'quota reminder') { $w.changed = Get-Date }
+    }
+    return $null
+  }
   $mins = Reset-Minutes $kind $screen
-  $until = if ($mins -ge 0) { (Get-Date).AddMinutes($mins) } else { (Get-Date).AddMinutes(60) }   # unknown: assume an hour
   $cur = ''
   if ($kind -eq 'antigravity') {
-    $f = [regex]::Matches($screen, '(?m)(?:auto|accept-edits|plan|default)\s+\S{1,2}\s+([^\r\n]+?)\s*(?:\S{1,2}\s+(?:low|medium|high|xhigh|max))?\s*$') | Select-Object -Last 1
-    $cur = if ($f) { Model-Short 'antigravity' $f.Groups[1].Value } else { '' }
+    $cur = $agyCur
     if (-not $cur) { $cur = Model-Short 'antigravity' $(if ($entry.model -ne 'default') { $entry.model } else { $script:agyDefaultRaw }) }
+    # D-037: Antigravity's real quota for this model's group gives the true reset time (no guessed window).
+    [void](Get-AgyUsage -Fresh)
+    $gs = Agy-GroupState (Agy-Group $cur)
+    if ($gs.known -and $gs.out -and $gs.until) { $mins = [int][math]::Ceiling(($gs.until - (Get-Date)).TotalMinutes) }
   }
   if ($kind -eq 'opencode') { $cur = [string]$entry.model }
-  Set-Quota (Quota-Key $kind $cur) $until
-  $resetText = if ($mins -ge 0) { "back at $($until.ToString('HH:mm'))" } else { 'reset time unknown' }
+  $recheck = [int](Fb-Of 'unknownResetRecheckMinutes' 10)
+  if ($mins -ge 0) {
+    $until = (Get-Date).AddMinutes($mins)
+    Set-Quota (Quota-Key $kind $cur) $until
+    $resetText = "back at $($until.ToString('ddd HH:mm'))"
+  } else {
+    # Reset time unknown: no invented window. Marked "unknown" and looked at again after $recheck minutes (a real
+    # quota reading, or the next stage that tries it, decides then).
+    $until = (Get-Date).AddMinutes($recheck)
+    Set-Quota (Quota-Key $kind $cur) $until -Unknown
+    $resetText = "reset time unknown, looked at again at $($until.ToString('HH:mm'))"
+  }
+  $w.limitUntil = $(if ($mins -ge 0) { $until } else { $null }); $w.resetText = $resetText
+  $script:stageWait = "Waiting for quota: stage $i ($($st.Role)) on $kind$(if ($cur) { " $cur" }), $resetText."
   Write-Host "  $kind ran out of plan quota$(if ($cur) { " on $cur" }) ($resetText)." -ForegroundColor Magenta
-  $wait = (-not $script:fbOn) -or $here -or ($mins -ge 0 -and $mins -le $script:fbWait -and -not $capped)
+  $wait = (-not $script:fbOn) -or $here -or ($mins -ge 0 -and $mins -le $script:fbWait)
+  # D-039: "credits balance too low" is not a limit that resets in minutes: hand over at once (another Antigravity
+  # model group with quota, else the next allowed agent), never wait it out.
+  if ($sig.credits -and -not $here) {
+    $wait = $false
+    $resetText = "AI credits too low$(if ($mins -ge 0) { "; quota back $($until.ToString('ddd HH:mm'))" })"
+    $w.resetText = $resetText
+    $script:stageWait = "Waiting for quota: stage $i ($($st.Role)) on $kind, $resetText."
+  }
   if (-not $wait -and $kind -eq 'antigravity') {
     $alt = Pick-AgyModel $st.Role
     if ($alt -and $alt -ne $cur) {
@@ -2250,6 +2999,7 @@ function Check-StageQuota([string]$terminal, [string]$kind, $entry, $st, [int]$i
         $entry.switches += $note
         Notify-User "$(Split-Path $Folder -Leaf): Antigravity switched model" "Stage $i ($($st.Role)): $(if ($cur) { $cur } else { 'model' }) out of quota ($resetText), now on $alt." 'info' $terminal
         Write-Host "  switched this Antigravity session to $alt; telling it to carry on." -ForegroundColor Magenta
+        $script:stageWait = ''
         Start-Sleep -Seconds 2
         Send-Agent $terminal ("Your previous model ran out of quota, so this session now runs on $alt. Carry on with your $($st.Role) work " +
           "exactly where you stopped, then finish every end-of-session step and, as your very last action, create .ai/relay/stage-$i.done whose first line is your signature.")
@@ -2265,28 +3015,126 @@ function Check-StageQuota([string]$terminal, [string]$kind, $entry, $st, [int]$i
     $alt = Pick-OpenCodeModel $st.Role @($cur)
     if ($alt) { $p = @{ agent = 'opencode'; model = $alt } }
   }
-  if (-not $wait -and -not $p) { $p = Pick-Agent $st.Role $kind }
+  # D-042 (B1): the next member of the stage's own chain first - also in a final chain ("!"), whose members are its
+  # fallbacks (2026-12-02: codex:sol|antigravity:hydrogen! waited for Codex while Antigravity had quota) - then an
+  # allowed fallback for a chain that isn't final.
+  $script:replWhy = @()
+  if (-not $wait -and -not $p) { $p = Pick-Replacement $st $entry $false }
   if (-not $p) {
     $w.limit = $true; $w.limitNudge = Get-Date
-    if (-not $w.limitSince) { $w.limitSince = Get-Date }   # the 30-minute cap counts from the first wait
-    $why = if ($here) { 'your own session' } elseif (-not $script:fbOn) { 'fallback is off' } elseif ($mins -ge 0 -and $mins -le $script:fbWait) { "it resets within $($script:fbWait) min" } else { 'no other agent has quota left' }
+    if (-not $w.limitSince) { $w.limitSince = Get-Date }   # waits count from the first minute (D-042: quotaWaitMaxMinutes)
+    $w.handoverAfter = if ($here -or -not $script:fbOn) { $null } elseif ($wait) { $w.limitSince.AddMinutes($script:fbMaxWait) } else { (Get-Date).AddSeconds(50) }
+    $why = if ($here) { 'your own session' } elseif (-not $script:fbOn) { 'fallback is off' } elseif ($wait) { "it resets within $($script:fbWait) min" } else { "nobody can take it now: $($script:replWhy -join '; ')" }
+    $w.lastWhy = $script:replWhy -join '; '
     Write-Host "  waiting for the quota to come back ($why)." -ForegroundColor Magenta
-    if ($why -eq 'no other agent has quota left') {
-      Notify-User "$(Split-Path $Folder -Leaf): relay is waiting for quota" "Stage $i ($($st.Role)): $kind is out ($resetText) and no other agent or free model can take over." 'error' $terminal
+    if (-not $wait) {
+      Notify-User "$(Split-Path $Folder -Leaf): relay is waiting for quota" "Stage $i ($($st.Role)): $kind is out ($resetText) and nobody can take over now ($($script:replWhy -join '; ')). It ends after $($script:quotaWaitMax) min of waiting." 'error' $terminal
     }
     return $null
   }
   return (Start-Takeover $terminal $kind $entry $st $i $msg $p "its plan quota ran out ($resetText)")
 }
+# D-042 (B2): a stage's clock: minutes waited for quota (finished waits + the current one), minutes worked (since $start,
+# without the waits after $waitAt0), and whether the waits passed $waitCap (quotaWaitMaxMinutes).
+function Stage-Clock([datetime]$start, [double]$waitAt0, [double]$waitCap) {
+  $w = $script:watch
+  $waited = [double]$script:stageWaitMin + $(if ($w.limit -and $w.limitSince) { ((Get-Date) - [datetime]$w.limitSince).TotalMinutes } else { 0 })
+  return @{ waited = $waited; worked = ((Get-Date) - $start).TotalMinutes - ($waited - $waitAt0); waitOver = ([bool]$w.limit -and $waited -ge $waitCap) }
+}
+# D-042 (B4): STOP while the stage waits for quota ends the stage now (it would never finish by itself).
+function Stop-EndsWait { return ((Test-Path $stopFile) -and [bool]$script:watch.limit) }
+# D-042: a quota wait ends (the agent works again, it was told to carry on, or another agent took over): its minutes are
+# added to the stage's waiting time (B2), which doesn't count against the stage's time limit.
+function Close-QuotaWait {
+  $w = $script:watch
+  if ($w.limitSince) { $script:stageWaitMin += ((Get-Date) - $w.limitSince).TotalMinutes }
+  $w.limit = $false; $w.limitSince = $null; $w.handoverAfter = $null; $script:stageWait = ''
+}
+# D-042 (B1): is a Claude/Codex limit still on? From numbers read after the limit was seen, else the reset time the
+# agent showed: 'over' | 'on' | 'unknown'. $u = Get-PlanUsage's result.
+function Limit-StateNow([string]$kind, $since, $until, $u) {
+  if ($kind -notin @('claude', 'codex')) { return 'unknown' }
+  $v = if ($u) { $u.$kind } else { $null }
+  if ($v -and $v.at -and $since) {
+    $at = $null; try { $at = [datetime]$v.at } catch {}
+    if ($at -and $at -gt [datetime]$since) {
+      $wins = @(@($v.fiveHour, $v.week) | Where-Object { $_ -and $null -ne $_.used })
+      if (@($wins | Where-Object { [double]$_.used -ge 98 }).Count) { return 'on' }
+      if ($wins.Count) { return 'over' }
+    }
+  }
+  if ($until -and [datetime]$until -le (Get-Date)) { return 'over' }
+  return 'unknown'
+}
+# D-042 (B3): is a menu, picker or question open on the agent's screen (its last lines)? '' = no, else what was seen.
+# Typing into one picks an option (2026-12-03: a "carry on" went into Codex's rate-limit menu and switched the
+# session to GPT-6-Luna).
+function Test-ScreenMenu([string]$screen) {
+  $ls = @(([string]$screen -split "`r?`n") | ForEach-Object { $_.TrimEnd() } | Where-Object { $_.Trim() } | Select-Object -Last 14)
+  $txt = $ls -join "`n"
+  if ($txt -match '(?i)(press enter to (confirm|select|continue)|enter to (confirm|select)|esc to (cancel|go back|close|exit)|use (the )?arrow keys|\(y/n\)|\[y/n\]|allow (once|always)|yes, and don.t ask|do you want to (proceed|continue|allow|make|run|switch))') { return $Matches[1] }
+  $mark = '[>' + [char]0x203A + [char]0x276F + [char]0x25B6 + [char]0x00BB + ']'
+  $opts = @($ls | Where-Object { $_ -match "^\s*(?:$mark\s*)?\d{1,2}[\.\)]\s+\S" })
+  $sel = @($ls | Where-Object { $_ -match "^\s*$mark\s*\d{1,2}[\.\)]\s+\S" })
+  if ($opts.Count -ge 2 -and $sel.Count) { return 'a numbered choice list' }
+  return ''
+}
+# The model an agent's screen shows in its status line (Codex: "gpt-6.2-sol ..."; Antigravity: its status line), or ''.
+function Screen-Model([string]$kind, [string]$screen) {
+  if ($kind -eq 'antigravity') { return Agy-ScreenModel $screen }
+  if ($kind -eq 'codex') {
+    $tail = @(([string]$screen -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -Last 6) -join "`n"
+    $m = [regex]::Matches($tail, '(?i)\bgpt-[0-9][\w.\-]*') | Select-Object -Last 1
+    if ($m) { return Model-Short 'codex' $m.Value }
+  }
+  return ''
+}
+# D-042 (B3): every relay nudge goes through here. Nothing is typed while the agent's screen shows a menu or a question
+# (noted in the stage's record and told to you, at most every 30 min); after a nudge the agent's model line is checked
+# against the stage's model. Returns $true when the text was sent.
+function Send-Nudge([string]$terminal, [string]$text, $entry, [string]$kind, [int]$i, [string]$what) {
+  if (-not $terminal) { return $false }
+  if (-not $entry) { $entry = @(@($script:history) | Where-Object { $_ -and $_.n -eq $i }) | Select-Object -Last 1 }
+  $hcExe = Find-Exe 'hc' @("$env:LOCALAPPDATA\Programs\herdr-core")
+  $scr = ''; try { $scr = (Invoke-Native $hcExe @('read', $terminal, '--lines', '25') 60).Out } catch {}
+  $menu = Test-ScreenMenu $scr
+  if ($menu) {
+    if (-not $script:menuNoted) { $script:menuNoted = @{} }
+    $last = $script:menuNoted[$terminal]
+    if (-not $last -or ((Get-Date) - $last).TotalMinutes -ge 30) {
+      $script:menuNoted[$terminal] = Get-Date
+      if ($entry) { $entry.switches += "$(Get-Date -Format HH:mm) nudge withheld ($what): the agent's screen shows a menu or question ('$menu')" }
+      Write-Host "  stage ${i}: not typing into the agent, its screen shows a menu or question ('$menu'). Answer it in its tab." -ForegroundColor Magenta
+      Notify-User "$(Split-Path $Folder -Leaf): stage $i shows a menu" "The $(if ($entry) { $entry.role } else { 'stage' }) ($kind) has a menu or question open ('$menu'), so the relay typed nothing ($what). Answer it in its tab." 'warning' $terminal
+    }
+    return $false
+  }
+  Send-Agent $terminal $text
+  if ($entry -and $kind -in @('codex', 'antigravity')) {
+    Start-Sleep -Seconds 3
+    try {
+      $now = Screen-Model $kind ((Invoke-Native $hcExe @('read', $terminal, '--lines', '12') 60).Out)
+      $mm = [string]$entry.model
+      $want = if ($mm -and $mm -notin @('default', 'its own')) { Model-Short $kind $mm } elseif ($kind -eq 'antigravity') { Model-Short 'antigravity' $script:agyDefaultRaw } else { '' }
+      if ($now -and $want -and $now -ne $want) {
+        $entry.switches += "$(Get-Date -Format HH:mm) after a nudge the session shows model $now, not the stage's $want"
+        Write-Host "  stage ${i}: after the nudge the $kind session shows model $now, not $want. Check its tab." -ForegroundColor Red
+        Notify-User "$(Split-Path $Folder -Leaf): stage $i changed model" "The $($entry.role) ($kind) now shows $now instead of $want after a relay nudge. Check its tab." 'error' $terminal
+      }
+    } catch {}
+  }
+  return $true
+}
 # Hand a running stage to another agent (D-027; D-034 adds stalls and the OpenRouter budget as reasons): same stage,
 # same done file; the new agent continues from the repo's state. Returns the new terminal.
 function Start-Takeover([string]$terminal, [string]$kind, $entry, $st, [int]$i, [string]$msg, $p, [string]$why) {
   $w = $script:watch
-  Stop-Agent $terminal
-  $take = "The $kind agent stopped in the middle of this stage because $why. You take over its stage. " +
+  $stopped = Abandon-Stage $entry $terminal $false $i $st "it was handed over ($why)"   # D-039: killed and its work kept before the new agent starts
+  $carry = $script:carryNote; $script:carryNote = ''   # told here, not again to the next stage
+  $take = "The $kind agent stopped in the middle of this stage because $why. You take over its stage. $carry" +
           "First look at git status, git diff and the newest .ai/HANDOFF.md and task-file notes to see what it already did; keep its good work and finish the rest. "
   $lvl = if ($entry.effort -in @('low', 'medium', 'high', 'xhigh', 'max')) { $entry.effort } else { [string]$script:effortByRole[$st.Role] }
-  $L = New-AgentLaunch $p.agent $st.Role $p.model $lvl ($take + $msg)
+  $L = New-AgentLaunch $p.agent $st.Role $p.model $lvl ($take + $msg) $i
   $argvJson = ConvertTo-Json -InputObject ([object[]]$L.argv) -Compress
   $tab = New-RelayStageTab $script:spaceId "$i $($st.Role) - $($p.agent) (takeover)" (@('--folder', $Folder, '--argv', $argvJson) + $L.taskArgs)
   $note = "$(Get-Date -Format HH:mm) $kind stopped ($why): $($p.agent) took over" +
@@ -2300,10 +3148,13 @@ function Start-Takeover([string]$terminal, [string]$kind, $entry, $st, [int]$i, 
   $entry.started = (Get-Date).ToString('o'); $entry.usage = $null
   $entry.free = Sel-IsFree $p.agent $L.model (Get-ORModels)
   $entry.terminal = [string]$tab.terminal; $entry.switches += $note
+  $entry.reason = "$($entry.reason); takeover: $why$(if ($p.why) { " ($($p.why))" })"
+  # (Abandon-Stage recorded what happened to the $kind agent and its work in the stage's switches.)
+  Mark-OutsideChain $entry ([string]$p.agent) $i
   Write-Host "  $($p.agent) takes over stage $i in terminal $($tab.terminal) (tab '$i $($st.Role) - $($p.agent) (takeover)')." -ForegroundColor Magenta
   Notify-User "$(Split-Path $Folder -Leaf): $($p.agent) took over stage $i" "$kind stopped during the $($st.Role) stage: $why." `
     $(if ($p.lastResort) { 'error' } else { 'warning' }) ([string]$tab.terminal)
-  $w.limit = $false; $w.limitSince = $null; $w.changed = Get-Date; $w.nudges = 0
+  Close-QuotaWait; $w.changed = Get-Date; $w.nudges = 0
   return [string]$tab.terminal
 }
 
@@ -2342,6 +3193,8 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   $job = if ($script:jobOf[$st.Role]) { "Your job as the $($st.Role): $($script:jobOf[$st.Role].TrimEnd('.')). " } else { '' }
   # A planning role (once) classifies the project and labels its tasks (D-035).
   if ($script:teamRoles | Where-Object { $_.role -eq $st.Role -and $_.once }) { $context = (Planner-Guide) + $context }
+  # A stage that was stopped before this one left its work somewhere: say where (D-039).
+  if ($script:carryNote) { $context = $script:carryNote + $context; $script:carryNote = '' }
   # Stable text first, the parts that change per stage last: providers cache a prompt's unchanged beginning (D-034).
   $msg = "${rules}You are the $($st.Role) in an automatic agent relay (team $Team). $job" +
          "Follow the Shared Project Protocol: read .ai/ first (bootstrap it if missing), " +
@@ -2350,7 +3203,21 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
          "As your very last action, after the commit, create the file .ai/relay/stage-$i.done whose first line is your signature.$verdictAsk$testAsk Then stop."
 
   # Which agent, model and effort (D-034): stage > task > run > project > global, then what fits right now.
+  Refresh-PlanData   # D-042: fresh plan numbers when they are over 10 minutes old
   $sel = Select-StageModel $st
+  # Nothing in the stage's chain fits now (D-037): a fallback the project allows (its own list, else the global one,
+  # never a denied agent, none for a final chain), else wait and say why. Never a silent substitution.
+  $sel.fallbackWhy = ''
+  if (-not $sel.fits -and $sel.agent -ne 'here') {
+    $fb = Pick-Agent $st.Role ''
+    if ($fb) {
+      $sel.info += "nothing in this stage's chain fits now ($($sel.whyNot -join '; ')): $($fb.agent) takes it, by the $($fb.why)"
+      $sel.fallbackWhy = "$($fb.why): $($sel.whyNot -join '; ')"
+      $sel.agent = [string]$fb.agent; $sel.model = [string]$fb.model; $sel.sourceShort = "fallback/$($fb.agent)"
+    } else {
+      $sel = Wait-ForStage $st $sel $label
+    }
+  }
   # Claude and Codex take Herdr's first message (--task). Antigravity CLI only accepts an
   # interactive first prompt through its -i / --prompt-interactive flag, so it goes in argv.
   $here = if ($sel) { $sel.agent -eq 'here' } else { $st.Agent -eq 'here' }
@@ -2362,10 +3229,16 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
                        source = $(if ($sel) { $sel.sourceShort } else { 'here' }); recheck = [bool]($sel -and $sel.recheck)
                        chain = $(if ($sel) { $sel.chain } else { '' }); testResult = ''; stalled = $false; free = $false
                        kind = [string]$sel.labels.kind; size = [string]$sel.labels.size; risk = [string]$sel.labels.risk
-                       projectType = $(if ((Get-ProjectProfile)) { [string](Get-ProjectProfile).projectType } else { '' }); explore = [bool]$sel.explore }
+                       projectType = $(if ((Get-ProjectProfile)) { [string](Get-ProjectProfile).projectType } else { '' }); explore = [bool]$sel.explore
+                       # D-037: why this agent, and whether it is outside the task's own chain (status.json, stats, night report).
+                       reason = $(if ($sel.fallbackWhy) { "fallback - $($sel.fallbackWhy)" } else { [string]$sel.source }); chainAgents = @($sel.chainAgents)
+                       outsideChain = $false }
   # A 'next' switch is used up by this stage; a 'run' switch stays.
   if ($script:overrides.Contains($st.Role) -and $script:overrides[$st.Role].scope -ne 'run') { $script:overrides.Remove($st.Role) }
   # Quality record (D-030): the commit before the stage, to count the agent's own commits after it.
+  # The project's uncommitted files before the agent starts: what an abandoned stage changed is told apart from older
+  # uncommitted work (D-039, Save-StageWork).
+  $script:stagePorc0 = @(Get-Porcelain); $script:stagePorcAt = Get-Date
   $headBefore = ''
   try { $hb = Invoke-Native (Get-Command git | Select-Object -First 1).Source @('-C', $Folder, 'rev-parse', 'HEAD') 30; if ($hb.Code -eq 0) { $headBefore = $hb.Out.Trim() } } catch {}
   [void]$script:history.Add($entry)
@@ -2414,10 +3287,12 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   # 5-hour plan use before the stage (Claude/Codex): with the value after it, the prediction learns (D-029).
   $pb = if ($kind -in @('claude', 'codex')) { Plan-5h $kind } else { $null }
   $entry.planBefore = $(if ($pb) { $pb.used } else { $null })
-  $L = New-AgentLaunch $plan.agent $st.Role $plan.model $plan.effort $msg
+  $L = New-AgentLaunch $plan.agent $st.Role $plan.model $plan.effort $msg $i
   $argv = $L.argv; $taskArgs = $L.taskArgs
   $entry.session = $L.session; $entry.model = $L.model; $entry.effort = $L.effort
   foreach ($nt in $plan.notes) { $entry.switches += "$(Get-Date -Format HH:mm) $nt" }
+  if ($plan.notes.Count) { $entry.reason = "$($entry.reason); $($plan.notes -join '; ')" }
+  Mark-OutsideChain $entry $plan.agent $i
   $entry.trial = [bool]$plan.trial
   $entry.free = Sel-IsFree $plan.agent $L.model (Get-ORModels)
   $argvJson = ConvertTo-Json -InputObject ([object[]]$argv) -Compress
@@ -2450,19 +3325,30 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   $entry.terminal = [string]$tab.terminal
   }
 
-  $start = Get-Date; $stopNoted = $false; $pauseNoted = $false
+  $start = Get-Date; $stopNoted = $false; $pauseNoted = $false; $nudged75 = $false
   $script:stageStart = $start
   Write-Status 'running' $st $label ([string]$tab.terminal)
   $logBefore = Count-Lines (Join-Path $Folder '.ai\LOG.md')
   Reset-Watch
+  $script:stageWait = ''
+  # D-042 (B2): minutes spent waiting for quota don't count against the stage's time limit; they have their own cap.
+  $script:stageWaitMin = 0.0; $waitAt0 = 0.0; $waitCap = $script:quotaWaitMax; $stopInWait = $false
   while (-not (Test-Path $marker)) {
     Start-Sleep -Seconds 10
-    Write-Status 'running' $st $label ([string]$tab.terminal)   # heartbeat: 'updated' older than ~1 min = relay not running
+    # heartbeat: 'updated' older than ~1 min = relay not running. While a stage waits for quota, the panel says so (D-037).
+    if ($script:stageWait) { Write-Status 'waiting' $st $label ([string]$tab.terminal) $script:stageWait }
+    else { Write-Status 'running' $st $label ([string]$tab.terminal) }
     # Plan quota ran out? Wait, switch model, or hand the stage to another agent (every mode, not only overnight).
     $newTerm = $null
     try { $newTerm = Check-StageQuota ([string]$tab.terminal) $kind $entry $st $i $msg $here }
     catch { Write-Host "  quota check failed this minute ($($_.Exception.Message)); the stage goes on." -ForegroundColor DarkGray }
     if ($newTerm) { $tab = [pscustomobject]@{ terminal = $newTerm }; $kind = $entry.agent; Write-Status 'running' $st $label $newTerm }
+    # D-042 (B4): a stage that waits for quota never finishes by itself, so STOP ends it now (its work kept, WIP).
+    if (Stop-EndsWait) {
+      $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st 'you asked to stop while it waited for quota'
+      Write-Host "  STOP while stage $i waited for quota: stage ended ($how)." -ForegroundColor Red
+      $stopInWait = $true; break
+    }
     if ((Test-Path $stopFile) -and -not $stopNoted) { Write-Host '  STOP requested - will stop when this stage finishes.' -ForegroundColor Red; $stopNoted = $true }
     if ((Test-Path $pauseFile) -and -not $pauseNoted) { Write-Host '  PAUSE requested - will pause when this stage finishes (delete the PAUSE file or press Resume to cancel).' -ForegroundColor Magenta; $pauseNoted = $true }
     if (-not (Test-Path $pauseFile)) { $pauseNoted = $false }
@@ -2472,8 +3358,46 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
     if ($gap -gt 5) {
       Write-Host "  the PC was asleep or busy for ~$([int]$gap) min; this stage's timers start again." -ForegroundColor DarkGray
       $script:watch.changed = Get-Date; $start = $start.AddMinutes($gap)
+      if ($script:watch.limitSince) { $script:watch.limitSince = $script:watch.limitSince.AddMinutes($gap) }   # nor a quota wait (D-042)
     }
     $script:watch.tick = Get-Date
+    # D-042 (B2): working time = time since the start minus quota waits (2026-12-02/03: the 120-min limit never fired
+    # for a stage that "waited" 8 hours, and fired after 346 min for another).
+    $clk = Stage-Clock $start $waitAt0 $waitCap
+    $waited = $clk.waited; $worked = $clk.worked
+    $entry.waitedMin = [math]::Round($waited, 1)
+    if ($clk.waitOver) {
+      $wq = "it waited $([int]$waited) min for quota (quotaWaitMaxMinutes $($script:quotaWaitMax)) and nobody could take it over$(if ($script:watch.lastWhy) { " ($($script:watch.lastWhy))" })"
+      if ($Overnight) {
+        $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st $wq
+        Write-Host "  stage ${i}: $wq; moving on ($how)." -ForegroundColor DarkYellow
+        Notify-User "$(Split-Path $Folder -Leaf): stage $i ended after waiting for quota" "$($st.Role): $wq. Its work is kept ($how)." 'warning' ([string]$tab.terminal)
+        break
+      }
+      $qText = "Stage $i has waited $([int]$waited) min for quota and nobody can take it over. [w]ait $($script:quotaWaitMax) min more / [n]ext stage (stops this agent, keeps its work) / [q]uit"
+      Notify-User "$(Split-Path $Folder -Leaf): stage $i waits for quota" $qText 'warning' ([string]$env:HC_TERMINAL_ID)
+      Write-Status 'waiting' $st $label ([string]$tab.terminal) $qText
+      $ans = Read-Choice "  $qText" 'n'
+      if ($ans -eq 'q') { Write-Status 'stopped'; Write-Host 'Stopped. Agents keep running in their tabs.'; Show-Summary; exit 1 }
+      if ($ans -ne 'w') {
+        $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st "you chose the next stage after it waited $([int]$waited) min for quota"
+        Write-Host "  moving on to the next stage ($how)." -ForegroundColor DarkYellow; break
+      }
+      $waitCap = $waited + $script:quotaWaitMax
+    }
+    # D-039: executors that hit the time limit used to leave everything uncommitted (2026-11-27: two 120-min stages,
+    # nothing committed, each round ~3 hours). At 75 % of the limit: commit now.
+    $nudgeRoles = @(Sel-Of 'commitNudgeRoles' @('executor'))
+    if (-not $nudged75 -and -not $here -and -not $script:watch.limit -and $st.Role -in $nudgeRoles -and $TimeoutMin -gt 0 -and $worked -ge 0.75 * $TimeoutMin) {
+      $left = [int]($TimeoutMin - $worked)
+      # D-042 (B3): not typed while a menu is open; tried again next time round.
+      if (Send-Nudge ([string]$tab.terminal) ("Time is nearly up: about $left of $TimeoutMin minutes left for this stage. Commit what you have now (work in progress is fine). " +
+          "If you can't finish in the time left, write the stage marker .ai/relay/stage-$i.done now and list what is unfinished in HANDOFF.md and the task's Notes.") $entry $kind $i '75 % commit nudge') {
+        $nudged75 = $true
+        $entry.switches += "$(Get-Date -Format HH:mm) 75 % of the stage time: asked to commit now"
+        Write-Host "  stage $i is at 75 % of its $TimeoutMin min: asked the agent to commit now." -ForegroundColor DarkYellow
+      }
+    }
     # The run's OpenRouter budget (D-034): a paid OpenCode stage over the stage cap, or over what the run may still
     # spend, is handed to a plan agent (seen 2026-11-25: GLM-5.3 as executor spent ~$1.80 in an hour).
     if ($kind -eq 'opencode' -and -not $here -and -not $entry.free -and -not $entry.budgetStop -and $entry.usage -and $null -ne $entry.usage.cost) {
@@ -2500,7 +3424,10 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
           $tab = [pscustomobject]@{ terminal = $newTerm }; $kind = $entry.agent; Write-Status 'running' $st $label $newTerm
           continue
         }
-        if ($Overnight) { Write-Host "  nobody can take stage $i over: interrupting it and moving on." -ForegroundColor DarkYellow; Stop-Agent ([string]$tab.terminal); break }
+        if ($Overnight) {
+          $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st 'it was stuck and nobody could take it over'
+          Write-Host "  nobody can take stage $i over: moving on ($how)." -ForegroundColor DarkYellow; break
+        }
         if (-not $entry.stuckNoted) {
           $entry.stuckNoted = $true
           Write-Host "  stage $i is stuck and no other agent can take it: look at its tab (the timeout question follows)." -ForegroundColor Magenta
@@ -2509,20 +3436,24 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
       }
     }
     if ($Overnight) {
-      # Nobody to ask: the watchdog above nudges a stuck agent and hands it on; plan limits are waited out.
-      if (((Get-Date) - $start).TotalMinutes -ge $TimeoutMin -and -not $script:watch.limit) {
-        Write-Host "  stage $i ran $TimeoutMin min: interrupting it and moving on (overnight)." -ForegroundColor DarkYellow
-        Stop-Agent ([string]$tab.terminal); break
+      # Nobody to ask: the watchdog above nudges a stuck agent and hands it on; plan limits are waited out (up to
+      # quotaWaitMaxMinutes, above), and the stage limit counts working time only (D-042).
+      if ($worked -ge $TimeoutMin) {
+        $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st "it ran $TimeoutMin min (the stage limit)"
+        Write-Host "  stage $i ran $TimeoutMin min: moving on (overnight; $how)." -ForegroundColor DarkYellow; break
       }
       continue
     }
-    if (((Get-Date) - $start).TotalMinutes -ge $TimeoutMin) {
-      $qText = "Stage $i has run $TimeoutMin min without finishing. [w]ait more / [n]ext stage / [q]uit"
+    if ($worked -ge $TimeoutMin) {
+      $qText = "Stage $i has run $TimeoutMin min without finishing. [w]ait more / [n]ext stage (stops this agent) / [q]uit"
       Write-Status 'waiting' $st $label ([string]$tab.terminal) $qText   # the panel shows the question, not 'Not responding'
       $ans = Read-Choice "  $qText" 'w'   # switched to overnight while asking: keep waiting, the watchdog takes over
       if ($ans -eq 'q') { Write-Status 'stopped'; Write-Host 'Stopped. Agents keep running in their tabs.'; Show-Summary; exit 1 }
-      if ($ans -eq 'n') { break }
-      $start = Get-Date; $script:watch.tick = Get-Date; $script:watch.changed = Get-Date
+      if ($ans -eq 'n') {
+        $how = Abandon-Stage $entry ([string]$tab.terminal) $here $i $st 'you chose the next stage'
+        Write-Host "  moving on to the next stage ($how)." -ForegroundColor DarkYellow; break
+      }
+      $start = Get-Date; $waitAt0 = $waited; $script:watch.tick = Get-Date; $script:watch.changed = Get-Date
     }
   }
   # @() outside the if: an if-expression unrolls a one-line file to a plain string, and [0] was then its first letter
@@ -2569,6 +3500,18 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
     } catch {}
   }
   $entry.state = $(if (Test-Path $marker) { 'done' } else { 'skipped' })
+  # An Antigravity stage that finished on a model: that model's group clearly has quota (D-037).
+  if ($entry.state -eq 'done' -and -not $here) { Mark-TabDone ([string]$tab.terminal) $i $st.Role ([string]$entry.agent) }   # D-039 (bug 4)
+  # D-041: agents that stay open after their stage (OpenCode) are ended once it is done, before the next stage starts.
+  if ($entry.state -eq 'done' -and -not $here -and ([string]$entry.agent) -in @(Default-Of 'endAgentsAfterDone' @('opencode'))) {
+    $wait = if ($entry.agent -eq 'opencode') { [int](Default-Of 'opencodeDoneGraceSeconds' 30) + 20 } else { 5 }
+    $endNote = End-DoneAgent ([string]$tab.terminal) $wait
+    if ($endNote) { $entry.switches += "$(Get-Date -Format HH:mm) $endNote" }
+  }
+  if ($entry.state -eq 'done' -and $kind -eq 'antigravity') {
+    $ms = Model-Short 'antigravity' $(if ($entry.model -and $entry.model -ne 'default') { [string]$entry.model } else { $script:agyDefaultRaw })
+    [void](Clear-Quota (Quota-Key 'antigravity' $ms))
+  }
   # A finished stage without a LOG line (OpenCode models skip it most): the relay writes one for it and commits only
   # LOG.md, so the shared record stays complete. Stats keep logLines = 0 (logFilled marks it): compliance stays honest.
   if ($entry.state -eq 'done' -and $entry.logLines -le 0) {
@@ -2589,7 +3532,8 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   }
   # A finished stage must not leave servers or test runs behind for the next one (a skipped stage may still be working).
   # ForEach-Object unrolls the list the function returns (else 'cleaned' becomes [[...]] and looks non-empty).
-  if ($entry.state -eq 'done') { $entry.cleaned = @(Stop-StageLeftovers ([string]$tab.terminal) $script:stageStart | ForEach-Object { $_ }) }
+  # D-038: also after a stage the relay gave up on (its agent is stopped by now), not only after a finished one.
+  if (-not $here) { $entry.cleaned = @(Stop-StageLeftovers ([string]$tab.terminal) $script:stageStart | ForEach-Object { $_ }) }
   $entry.finished = (Get-Date).ToString('o')
   $entry.minutes = [math]::Round(((Get-Date) - $script:stageStart).TotalMinutes, 1)
   $entry.by = $who
@@ -2614,19 +3558,66 @@ function Run-Stage($st, [string]$label, [string]$next, [string]$context) {
   Write-Status 'running' $st $label ([string]$tab.terminal)
   $costNote = if ($entry.usage -and $null -ne $entry.usage.cost) { "  |  `${0:N2}" -f [double]$entry.usage.cost } else { '' }
   Write-Host ("  done by {0}  |  {1} new LOG line(s)  |  {2:N0} min{3}{4}" -f $who, $added, ((Get-Date) - $start).TotalMinutes, $costNote, $extra) -ForegroundColor Green
+  if ($stopInWait) { Check-Controls }   # D-042 (B4): STOP ended a quota wait: the relay stops now, status 'stopped'
+}
+# D-037: a stage running on an agent its task's chain doesn't name is flagged (status.json, stats, night report) and
+# you are told, so a substitution never shows up only in git history.
+function Mark-OutsideChain($entry, [string]$agent, [int]$i) {
+  $chain = @($entry.chainAgents | Where-Object { $_ })
+  if (-not $chain.Count -or $agent -in $chain -or $entry.outsideChain) { return }
+  $entry.outsideChain = $true
+  $msg = "stage $i ($($entry.role)) runs on $agent, outside its task's chain ($($chain -join ', ')): $($entry.reason)"
+  Write-Host "  NOTE: $msg" -ForegroundColor Magenta
+  Notify-User "$(Split-Path $Folder -Leaf): $($entry.role) on $agent" $msg 'warning' ([string]$entry.terminal)
+}
+# D-037: no allowed agent can take the stage now (all out, the rest denied or the chain is final): wait visibly and
+# continue by itself as soon as one fits (quota back, a 'relay switch', or you edit the task line or profile).
+function Wait-ForStage($st, $sel, [string]$label) {
+  $told = $false; $since = Get-Date
+  while ($true) {
+    $denied = @(@(Fb-Of 'agents' @()) | ForEach-Object { [string]$_ } | Where-Object { Agent-Denied $_ } | ForEach-Object { "$_ denied by the project" })
+    $reasons = @($sel.whyNot) + $denied + $(if ($script:stageFinal) { @('final chain: no fallback') } else { @() })
+    $txt = "Waiting: $($st.Role)$(if ($sel.task) { " of $($sel.task)" }) has no allowed agent free ($($reasons -join '; ')). It starts by itself when one is; or use relay switch, Pause or Stop."
+    Write-Status 'waiting' $st $label '' $txt
+    if (-not $told) {
+      $told = $true
+      Write-Host "`n  $txt" -ForegroundColor Magenta
+      Notify-User "$(Split-Path $Folder -Leaf): $($st.Role) is waiting" ($reasons -join '; ') 'warning' ([string]$env:HC_TERMINAL_ID)
+    }
+    for ($k = 0; $k -lt 6; $k++) { Start-Sleep -Seconds 10; if ((Test-Path $stopFile) -or (Test-Path $switchFile) -or (Test-Path $overnightFile)) { break } }
+    Check-Controls
+    $script:usageAt = [datetime]::MinValue
+    $s2 = Select-StageModel $st
+    if ($s2.fits) {
+      Write-Host "  $(Format-Cand $s2) is free again after $([int]((Get-Date) - $since).TotalMinutes) min." -ForegroundColor DarkCyan
+      $s2.fallbackWhy = ''; return $s2
+    }
+    $fb = Pick-Agent $st.Role ''
+    if ($fb) {
+      $s2.info += "$($fb.agent) takes it, by the $($fb.why)"; $s2.fallbackWhy = "$($fb.why): $($s2.whyNot -join '; ')"
+      $s2.agent = [string]$fb.agent; $s2.model = [string]$fb.model; $s2.sourceShort = "fallback/$($fb.agent)"
+      return $s2
+    }
+    $sel = $s2
+  }
 }
 # Who takes over a running stage (stall, budget): the next candidate in its chain that fits, else the quota planner's
 # choice. $noPaidOR: not a paid OpenRouter model (the budget was the reason). @{ agent; model } or $null.
+# D-042: why nobody was found is kept in $script:replWhy (shown while a stage waits for quota).
 function Pick-Replacement($st, $entry, [bool]$noPaidOR) {
+  $script:replWhy = @()
   $chain = @(); try { $chain = Parse-Chain ([string]$entry.chain) } catch {}
   foreach ($c in $chain) {
     if ($c.agent -eq $entry.agent -and ($c.agent -ne 'opencode' -or -not $c.model -or [string]$entry.model -like "*$($c.model)*")) { continue }
     if ($c.agent -eq 'here') { continue }
     if ($noPaidOR -and $c.agent -eq 'opencode' -and -not (Sel-IsFree 'opencode' $c.model (Get-ORModels))) { continue }
-    if (-not (Candidate-Fits $c $st.Role)) { return @{ agent = $c.agent; model = $c.model } }
+    $r = Candidate-Fits $c $st.Role
+    if (-not $r) { return @{ agent = $c.agent; model = $c.model; why = "next in the stage's chain: $(Format-Cand $c)" } }
+    $script:replWhy += "$(Format-Cand $c): $r"
   }
   $p = Pick-Agent $st.Role $entry.agent
-  if ($p -and $noPaidOR -and $p.agent -eq 'opencode' -and -not (Sel-IsFree 'opencode' $p.model (Get-ORModels))) { return $null }
+  if ($p -and $noPaidOR -and $p.agent -eq 'opencode' -and -not (Sel-IsFree 'opencode' $p.model (Get-ORModels))) { $p = $null }
+  if (-not $p) { $script:replWhy += $(if ($script:stageFinal) { 'final chain (!): no fallback outside it' } else { 'no allowed fallback agent has quota' }) }
   return $p
 }
 
@@ -2682,10 +3673,16 @@ trap {
   break
 }
 # ---------- 'relay explain': what each role would get, and why; starts nothing (D-034) ----------
+if ($Cleanup) { exit (Invoke-RelayCleanup) }
 if ($Explain) {
   $ids = if ($Tasks.Trim()) { @($Tasks -split '[,\s]+' | Where-Object { $_ }) } else { @(Find-RunTask) }
   $roles = @(); foreach ($stg in @($first) + @($loopStages)) { if ($stg -and $stg.Role -notin @($roles | ForEach-Object { $_.Role })) { $roles += $stg } }
   Write-Host "`nModel selection for '$name' (profile: run '$RunProfile', project '$(if ((Get-ProjectProfile)) { (Get-ProjectProfile).default })', global '$(Sel-Of 'profile' 'team')')" -ForegroundColor Cyan
+  # D-042: your plans now (subscriptions.json + live numbers, each with its age); chains are checked against them below.
+  Refresh-PlanData
+  Write-Host "plans$(if (-not (Get-Subscriptions)) { ' (no subscriptions.json: only what is detected)' }):" -ForegroundColor DarkCyan
+  foreach ($pl in (Plan-Lines)) { Write-Host "  $pl" -ForegroundColor DarkCyan }
+  $planErrors = 0
   foreach ($id in $ids) {
     $script:currentTask = $id
     $ti = Read-TaskInfo $Folder $id
@@ -2699,15 +3696,39 @@ if ($Explain) {
       Write-Host ("  {0,-9} -> {1}" -f $stg.Role, (Format-Cand $s)) -ForegroundColor Yellow
       Write-Host "              chain $($s.chain); $($s.source)" -ForegroundColor DarkGray
       foreach ($nt in $s.info) { Write-Host "              $nt" -ForegroundColor DarkGray }
+      if (-not $s.fits) {
+        $fb = Pick-Agent $stg.Role ''
+        if ($fb) { Write-Host "              nothing in the chain fits now: $($fb.agent)$(if ($fb.model) { ":$($fb.model)" }) would take it ($($fb.why)), flagged as outside the chain" -ForegroundColor Yellow }
+        else { Write-Host "              nothing in the chain fits now and no allowed fallback: this stage would WAIT (and say why)" -ForegroundColor Yellow }
+      }
+      # D-042: the chain against your plans.
+      $cands = @(); try { $cands = Parse-Chain ([string]$s.chain) } catch {}   # (a list as one object: not @())
+      $chk = Test-ChainPlan $cands ([bool]$s.final) $stg.Role
+      foreach ($e in $chk.errors) { Write-Host "              PLAN ERROR: $e" -ForegroundColor Red; $planErrors++ }
+      foreach ($x in $chk.warnings) { Write-Host "              warning: $x" -ForegroundColor Yellow }
+      if ($chk.suggest) { Write-Host "              suggestion: $($chk.suggest)" -ForegroundColor DarkCyan }
     }
   }
+  if ($planErrors) { Write-Host "`n$planErrors chain member(s) name a model your plan doesn't include: the relay skips them; fix the Relay: lines or subscriptions.json." -ForegroundColor Red }
   Write-Host "`nFirst round shown. In fix rounds a tester (and the $($script:judgeRole)) may step a model down after a small fix;" -ForegroundColor DarkGray
   Write-Host 'a tester that passed what was then failed is escalated. Quota and budget are checked again when each stage starts.' -ForegroundColor DarkGray
   exit 0
 }
 # A run of a few hours must not stall because the PC went to sleep (D-034; overnight runs always did this).
 if ([bool](Sel-Of 'keepAwake' $true) -and -not $Overnight) { Keep-Awake }
+# D-037: remember this project in usage/relays.json, so the 10-minute refresher can mark the relay 'lost' in its
+# status.json if its process dies (a closed tab or space, a restart): scripts then see it too, not only the panel.
+try {
+  $regPath = Join-Path $script:usageDir 'relays.json'
+  $reg = [ordered]@{}
+  $old = Read-Json $regPath
+  if ($old) { foreach ($p in $old.PSObject.Properties) { if ([datetime]$p.Value -gt (Get-Date).AddDays(-14)) { $reg[$p.Name] = [string]$p.Value } } }
+  $reg[$Folder] = (Get-Date).ToString('o')
+  [IO.File]::WriteAllText($regPath, ($reg | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+} catch {}
 Write-Host "`nRelay for '$name'" -ForegroundColor Cyan
+# D-042: one line per plan (subscriptions.json + live numbers, with their age), at the start of every relay.
+try { Refresh-PlanData; foreach ($pl in (Plan-Lines)) { Write-Host "  plan: $pl" -ForegroundColor DarkCyan } } catch {}
 if ($script:daySkip) {
   Write-Host "  permissions: ALL agent permission checks skipped for this project ($($script:daySkipWhy)); -KeepPermissions keeps them." -ForegroundColor Yellow
 }
@@ -2787,15 +3808,17 @@ function Planner-Guide {
   $parts = @()
   $pp = Get-ProjectProfile
   $types = Sel-Of 'projectTypes' $null
-  if (-not $pp -and $types) {
+  $classified = $pp -and $pp.PSObject.Properties['projectType'] -and $pp.projectType
+  if (-not $classified -and $types) {
     $list = @($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) ($($_.Value.use); usual kinds: $($_.Value.typical))" })
-    $parts += "FIRST, as this project has no .ai/relay-profile.json yet: decide what kind of project it is and write that file (JSON) " +
+    $keep = if ($pp) { "(it exists with your user's rules such as deny and fallback: keep them and add the fields below) " } else { '' }
+    $parts += "FIRST, as this project's .ai/relay-profile.json has no projectType yet $($keep): decide what kind of project it is and write that file (JSON) " +
               "with projectType (one of: $($list -join '; ')), complexity (S, M or L), risk (low, medium or high: high = payments, " +
               "accounts, personal data, legal claims or a live site at stake), default (the profile listed for that type: " +
               "$((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name)=$($_.Value.profile)" })) -join ', ')), " +
               "budget {runCapUsd: $((@($types.PSObject.Properties | Where-Object { -not $_.Name.StartsWith('_') } | ForEach-Object { "$($_.Name) $($_.Value.budget)" })) -join ', ')} " +
               "and why (one line). Commit it with your other files."
-  } elseif ($pp) {
+  } elseif ($classified) {
     $parts += "This project is a $($pp.projectType) (complexity $($pp.complexity), risk $($pp.risk)) per .ai/relay-profile.json; keep that file unless the project clearly changed."
   }
   $kinds = Sel-Of 'kinds' $null
@@ -2854,11 +3877,12 @@ function Read-QueueTask([string]$id) {
   # The full task info (with its Labels), so the list shows what the kind matrix will pick (D-035).
   $ti = Read-TaskInfo $Folder $id
   if (-not $ti) { $ti = @{ relayLine = [string]$rl; id = $id } }
+  $script:stageTask = $ti   # deny rules depend on the task's kind (D-037)
   $layers = Get-SelLayers $ti
   $shown = foreach ($st in $stages) {
     $tr = $script:teamRoles | Where-Object { $_.role -eq $st.Role } | Select-Object -First 1
     $res = Resolve-Role $st.Role $layers @{ agent = [string]$st.Agent; effort = $(if ($tr -and $tr.effort -ne 'default') { [string]$tr.effort } else { '' }) } (Sel-Of 'agentModels' $null)
-    "$($st.Role)=$((@($res.candidates) | ForEach-Object { Format-Cand $_ }) -join '|')"
+    "$($st.Role)=$((@($res.candidates | Where-Object { -not (Agent-Denied $_.agent) }) | ForEach-Object { Format-Cand $_ }) -join '|')"
   }
   return [ordered]@{ id = $id; title = $(if ($title) { $title } else { $id }); file = $file.Name
                      agents = ($shown -join ', '); stages = $stages
@@ -2935,6 +3959,17 @@ function Run-Queue {
   while ($true) {
     Load-Queue $ids
     Show-Queue
+    # D-042: every task's chains against your plans, before the queue starts.
+    $savedJob = $script:job; $savedTask = $script:currentTask; $errs = 0
+    try {
+      foreach ($t in $script:queueList) {
+        $script:currentTask = $t.id; Reset-JobSel; $script:job.explore = $false
+        $roles = @(); foreach ($stg in @($t.stages)) { if ($stg -and $stg.Role -notin @($roles | ForEach-Object { $_.Role })) { $roles += $stg } }
+        $errs += Show-ChainPlanChecks $roles "  $($t.id) "
+      }
+    } catch { Write-Host "  (plan check skipped: $($_.Exception.Message))" -ForegroundColor DarkGray }
+    $script:job = $savedJob; $script:currentTask = $savedTask
+    if ($errs) { Write-Host "  $errs chain member(s) name a model your plan doesn't include: the relay skips them (fix the Relay: lines or subscriptions.json)." -ForegroundColor Red }
     if ($Overnight) { Write-Host '  overnight: starting the queue as planned.' -ForegroundColor DarkGray; break }
     Write-Status 'waiting' $null '' '' "Queue ready: $($script:queueList.Count) tasks. Check it in the AI Relay tab: y = start, r = re-read after editing the task files' Relay: lines, q = quit."
     $a = (Read-Choice "`nStart this queue? [y]es / [r]e-read task files / [q]uit" 'y').Trim().ToLower()
@@ -3020,9 +4055,12 @@ function Start-Overnight {
       Write-Host '  codex     : trusted.' -ForegroundColor Green
     } else { $problems += "Codex isn't trusted here: a Codex stage would wait at its trust question" }
   } else { Write-Host '  codex     : folder trusted' }
-  $u = Get-PlanUsage
-  $fmt = { param($v) if (-not $v) { 'no data' } else { "5h $(if ($v.fiveHour) { [math]::Round($v.fiveHour.used) } else { '-' })%, week $(if ($v.week) { [math]::Round($v.week.used) } else { '-' })%" } }
-  Write-Host "  usage now : Claude $(& $fmt $u.claude) | Codex $(& $fmt $u.codex) | Antigravity not reported. Limits hit at night are waited out."
+  # D-042: one line per plan, fresh numbers with their age (stale ones show as ?%, not as current).
+  Refresh-PlanData
+  $pls = @(Plan-Lines)
+  Write-Host "  usage now : $($pls[0])"
+  foreach ($pl in @($pls | Select-Object -Skip 1)) { Write-Host "              $pl" }
+  Write-Host "              Limits hit at night: the stage's chain takes over, else it waits up to $($script:quotaWaitMax) min, then ends (WIP) and the next goes on."
   Write-Host '  windows   : the relay keeps the PC awake while it runs. Keep it on power; set Windows Update active hours to cover the night.' -ForegroundColor DarkGray
   Write-Host '  you       : watch or step in any time (type in any stage tab; Pause/Stop in the AI Project panel).' -ForegroundColor DarkGray
   foreach ($p in $problems) { Write-Host "  PROBLEM   : $p" -ForegroundColor Red }
@@ -3056,8 +4094,13 @@ function Write-NightReport([string]$how, [switch]$IncludeCurrentQueue) {
       foreach ($t in $reportTasks) { $L += "| $($t.id) $($t.title) | $($t.state) | $($t.verdict) | $($t.rounds) | $($t.agents) |" }
       $L += ''
     }
-    $L += '## Stages', '', '| # | Task | Role | Agent | State | Min | Cleaned up |', '|---|---|---|---|---|---|---|'
-    foreach ($h in $script:history) { $L += "| $($h.n) | $($h.task) | $($h.role) | $($h.agent) | $($h.state) | $($h.minutes) | $((@($h.cleaned | ForEach-Object { $_ }) -join '; ')) |" }
+    $L += '## Stages', '', '| # | Task | Role | Agent | Model | State | Min | Why this agent | Switches | Cleaned up |', '|---|---|---|---|---|---|---|---|---|---|'
+    foreach ($h in $script:history) {
+      $agentCell = "$($h.agent)$(if ($h.outsideChain) { ' **(outside the task''s chain)**' })"
+      $L += "| $($h.n) | $($h.task) | $($h.role) | $agentCell | $($h.model) | $($h.state) | $($h.minutes) | $(([string]$h.reason) -replace '\|', '/') | $((@($h.switches | ForEach-Object { $_ }) -join '; ') -replace '\|', '/') | $((@($h.cleaned | ForEach-Object { $_ }) -join '; ')) |"
+    }
+    $outside = @($script:history | Where-Object { $_.outsideChain })
+    if ($outside.Count) { $L += '', "**$($outside.Count) stage(s) ran on an agent outside their task's chain:** $(($outside | ForEach-Object { "stage $($_.n) $($_.role) on $($_.agent)" }) -join ', ')." }
     $L += '', '## Commits on the branch', ''
     $L += @((Git-Out @('log', '--oneline', "$($script:nightBase)..HEAD")) -split "`r?`n" | Where-Object { $_ } | ForEach-Object { "- $_" })
     if ($script:fatal) { $L += '', "## Stopped by an error", '', $script:fatal }
@@ -3108,6 +4151,7 @@ if ($Queue -or $Tasks.Trim()) {
   }
   Write-Host "`n== Queue finished ==" -ForegroundColor Cyan
   Write-Status 'finished'
+  Close-RunTabs   # D-039: finished stage tabs don't pile up
   $doneN = @($script:allTasks | Where-Object { $_.state -eq 'done' }).Count
   Notify-User "$name`: queue finished" "$doneN of $(@($script:allTasks).Count) task(s) done." $(if ($doneN -eq @($script:allTasks).Count) { 'success' } else { 'warning' }) ([string]$env:HC_TERMINAL_ID)
   foreach ($t in $script:allTasks) { Write-Host ("  {0,-8} {1,-13} {2}" -f $t.id, $t.state, $t.title) -ForegroundColor $(if ($t.state -eq 'done') { 'Green' } else { 'Yellow' }) }
@@ -3122,6 +4166,7 @@ Write-NightReport 'finished'
 
 Write-Host "`n== Relay finished ==" -ForegroundColor Cyan
 Write-Status 'finished'
+Close-RunTabs   # D-039: finished stage tabs don't pile up
 Notify-User "$name`: relay finished" $(if ($script:verdict -eq 'APPROVED') { "$($script:judgeRole) approved after $round fix round(s)." }
   elseif ($script:verdict) { "Still CHANGES_REQUESTED after $round fix round(s): see .ai/HANDOFF.md." } else { 'All stages done.' }) `
   $(if ($script:verdict -and $script:verdict -ne 'APPROVED') { 'warning' } else { 'success' }) ([string]$env:HC_TERMINAL_ID)

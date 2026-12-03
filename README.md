@@ -40,9 +40,13 @@ You choose which agent plays each role and how hard each one thinks.
   relay that is already running** to overnight, or change its limits mid-night.
 - **Quota fallback and planning**: a limit that resets within 20 minutes is waited out; otherwise Antigravity
   switches model inside its session and a Claude or Codex stage is handed to another agent that continues from the
-  repo's state. No wait lasts over 30 minutes. Before each stage the relay skips an agent that probably can't finish
+  repo's state, the next member of the stage's own chain first. Waits are judged from fresh usage numbers, a stage
+  waits at most an hour in all, and STOP ends a wait at once. Before each stage the relay skips an agent that probably can't finish
   it (learned from your past stages); relay stages use Claude only up to 75 % of its 5-hour limit, so your own
   Claude chats keep working; near a limit the tester starts one effort step lower (never the executor).
+- **Knows your plans**: `subscriptions.json` (copy `subscriptions.example.json`) says what your Claude, Codex and
+  Antigravity plans include. A model your plan doesn't have is never picked, `relay explain` flags chains that name
+  one, and every plan line shows how old its numbers are.
 - **OpenCode + OpenRouter (optional fourth agent)**: the relay picks a cheap OpenRouter model per role from live
   data (listed now, tool calling, within your key's budget, paced weekly) and measures its exact cost. Free models
   only for projects you allow.
@@ -167,7 +171,8 @@ when starting a relay overrides it.
 | `codexApproveForMe` | `true` | Codex stages start with `--approve-for-me`: Codex keeps its sandbox, and its own automatic reviewer answers its approval requests (such as its git commits), so a stage doesn't stop on a prompt each time. |
 | `codexWindowsSandbox` | `"mxc"` | The Windows sandbox Codex stages run in (`-c windows.sandbox=<value>`). `"none"` leaves it to your Codex config. |
 | `fallback.waitMinutes` | `20` | A plan limit that resets within this many minutes is waited out; a longer one makes the relay switch. |
-| `fallback.maxWaitMinutes` | `30` | No quota wait lasts longer; then the relay switches anyway. |
+| `fallback.maxWaitMinutes` | `30` | A wait for a soon reset lasts at most this long; then the relay hands the stage over. |
+| `fallback.quotaWaitMaxMinutes` | `60` | A stage waits for quota at most this long in all; overnight it then ends (work kept), in the daytime the relay asks. |
 | `fallback.models` | Antigravity chain | Each agent's model order for in-session switches (Antigravity: `hydrogen`, `opus`, `sonnet`, `flash`, `gpt-oss`). |
 | `fallback.agents` | `codex, claude, antigravity, opencode` | Who takes over a stage when its agent is out, in this order. |
 | `fallback.claudeReservePercent` | `75` | Relay stages use Claude only up to this share of its 5-hour limit (the judge up to `judgeClaudePercent`, 90). |
@@ -281,6 +286,9 @@ restarted, the relay waits up to 20 minutes for it to come back.
 - **macOS and Linux**: move the relay engine from PowerShell into the mod's JavaScript (Herdr mods can run
   programs, open tabs, read files and watch folders). Setup would write shell profiles instead of the Windows
   PATH, and the usage readers would get Unix paths.
+- A first-run wizard in the panel: pick your plans and agents once, then see a ready-made chain per role.
+- Read Claude's plan limits directly, so its plan line is never stale between relay sessions.
+- Read each agent's state from its own status or JSON output where one exists, instead of its screen.
 - More built-in teams (docs, design review).
 - A Herdr TUI port, if there is interest.
 

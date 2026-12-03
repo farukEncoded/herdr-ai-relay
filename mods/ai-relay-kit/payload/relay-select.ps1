@@ -77,11 +77,15 @@ function Parse-Spec([string]$text, $names = $script:modelNames) {
 
 # "a|b~c" -> array of specs (a chain, best first). "~" joins equally good candidates into one group (spec.group):
 # within a group the relay starts the one whose plan has the most quota left (D-035).
+# A trailing "!" makes the chain final (D-037): no fallback beyond what it lists (spec.final on every candidate).
 function Parse-Chain([string]$text, $names = $script:modelNames) {
   $list = @(); $g = 0
-  foreach ($p in (([string]$text) -split '\|')) {
+  $t = ([string]$text).Trim()
+  $final = $t.EndsWith('!')
+  if ($final) { $t = $t.TrimEnd('!').Trim() }
+  foreach ($p in ($t -split '\|')) {
     if (-not $p.Trim()) { continue }
-    foreach ($q in ($p -split '~')) { if ($q.Trim()) { $s = Parse-Spec $q $names; $s.group = $g; $list += ,$s } }
+    foreach ($q in ($p -split '~')) { if ($q.Trim()) { $s = Parse-Spec $q $names; $s.group = $g; $s.final = $final; $list += ,$s } }
     $g++
   }
   return ,$list
@@ -152,6 +156,7 @@ function Parse-RelayLine([string]$line, $names = $script:modelNames) {
     if ($kv.Count -ne 2) { continue }
     # Markdown around the line (**Relay:** `...`) leaves * and ` on the edges.
     $k = ($kv[0] -replace '^[^A-Za-z]+', '').Trim().ToLower(); $v = $kv[1].Trim().Trim('`', '"', "'", '*', ' ')
+    # ("!" ends a final chain; Trim above must not have eaten it: it isn't in the trim set.)
     if (-not $k -or -not $v) { continue }
     if ($k -eq 'profile') { $r.profile = $v.ToLower(); continue }
     if ($k -notmatch '^[a-z][a-z0-9-]*(\.recheck)?$') { continue }
@@ -231,7 +236,7 @@ function Resolve-Role([string]$role, $layers, $base, $agentModels) {
   }
   $cands = @()
   foreach ($c in $chain) {
-    $x = @{ agent = $c.agent; model = $c.model; effort = $c.effort; agentFrom = $agentFrom; group = $c.group
+    $x = @{ agent = $c.agent; model = $c.model; effort = $c.effort; agentFrom = $agentFrom; group = $c.group; final = [bool]$c.final
             modelFrom = $(if ($c.model) { $agentFrom } else { '' }); effortFrom = $(if ($c.effort) { $agentFrom } else { '' }) }
     if ($x.model -and -not (Sel-ModelFits $x.agent $x.model)) { $notes += "$($x.model) is not a $($x.agent) model: ignored"; $x.model = ''; $x.modelFrom = '' }
     $hit = & $find 'model' $x.agent 0 $ai

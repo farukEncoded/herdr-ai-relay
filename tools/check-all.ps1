@@ -17,6 +17,30 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
   }
 } else { Write-Host '  SKIP node not found' -ForegroundColor Yellow }
 
+# node --check only parses: a helper used but never defined (0.4.0: protoFile in lib.js) fails only when the panel runs.
+# So: every camelCase function called in a mod file must be defined there, imported, a parameter or a known global.
+Write-Host '== JavaScript (every called helper is defined or imported)'
+$jsGlobals = @('setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+               'encodeURIComponent', 'decodeURIComponent', 'encodeURI', 'decodeURI', 'structuredClone', 'queueMicrotask')
+Get-ChildItem (Join-Path $root 'mods') -Recurse -Filter *.js | Where-Object { $_.Name -notlike '*.d.ts' } | ForEach-Object {
+  $src = [IO.File]::ReadAllText($_.FullName)
+  $code = [regex]::Replace($src, '(?s)/\*.*?\*/|//[^\r\n]*|`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''', ' ')
+  $defined = @{}
+  # Definitions from the raw source (string stripping can be thrown off by a quote inside a regex literal).
+  foreach ($m in [regex]::Matches($src, '\b(?:function\*?|const|let|var|class)\s+([A-Za-z_$][\w$]*)')) { $defined[$m.Groups[1].Value] = $true }
+  foreach ($m in [regex]::Matches($code, '(?s)\bimport\s*\{([^}]*)\}')) { foreach ($n in ($m.Groups[1].Value -split ',')) { $x = ($n -split '\s+as\s+')[-1].Trim(); if ($x) { $defined[$x] = $true } } }
+  foreach ($m in [regex]::Matches($code, '\bimport\s+([A-Za-z_$][\w$]*)')) { $defined[$m.Groups[1].Value] = $true }
+  # Class and object methods: "name(args) {" at the start of a line.
+  foreach ($m in [regex]::Matches($src, '(?m)^\s*(?:static\s+)?(?:async\s+)?\*?([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*\{')) { $defined[$m.Groups[1].Value] = $true }
+  # Parameters of functions, arrows and methods, and destructured names.
+  foreach ($m in [regex]::Matches($code, '\(([^()]*)\)\s*(?:=>|\{)')) { foreach ($n in [regex]::Matches($m.Groups[1].Value, '[A-Za-z_$][\w$]*')) { $defined[$n.Value] = $true } }
+  foreach ($m in [regex]::Matches($code, '\b([A-Za-z_$][\w$]*)\s*=>')) { $defined[$m.Groups[1].Value] = $true }
+  foreach ($m in [regex]::Matches($code, '(?:const|let|var)\s*[\[{]([^\]}]*)[\]}]')) { foreach ($n in [regex]::Matches($m.Groups[1].Value, '[A-Za-z_$][\w$]*')) { $defined[$n.Value] = $true } }
+  $missing = @([regex]::Matches($code, '(?<![.\w$])([a-z][a-z0-9]*[A-Z][A-Za-z0-9]*)\s*\(') | ForEach-Object { $_.Groups[1].Value } |
+               Select-Object -Unique | Where-Object { -not $defined.ContainsKey($_) -and $_ -notin $jsGlobals })
+  if ($missing.Count) { Bad "$(Rel $_.FullName): used but not defined or imported: $($missing -join ', ')" } else { Ok (Rel $_.FullName) }
+}
+
 Write-Host '== PowerShell (parse, ASCII)'
 Get-ChildItem $root -Recurse -Filter *.ps1 | ForEach-Object {
   $errs = $null

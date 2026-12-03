@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.1 (2026-12-03)
+
+**The relay knows your plans, waits less, and never loses or mixes up work.** Four rounds of fixes from real
+overnight runs (27 Nov - 3 Dec).
+- **Knows your plans.** Copy `subscriptions.example.json` to `subscriptions.json` and fill in your Claude, Codex and
+  Antigravity plans. A model your plan doesn't include is never picked. `relay explain` and the queue start flag a
+  chain that names one (PLAN ERROR), warn when every member of a chain draws on one quota, and suggest another vendor
+  that has quota now. Even without the file, the relay reads which quota groups your Antigravity plan has
+  (`agy -p /usage`) and Codex's plan type.
+- **Plan lines with their age.** The relay start, the overnight pre-flight and `relay explain` show one line per
+  vendor. A number older than its window, or read before the window reset, shows as `?%`, never as current.
+- **Shorter, smarter quota waits.** When an agent hits a limit, the next member of the stage's own chain takes over
+  at once (also in a final `!` chain). While a stage waits, fresh numbers and the reset time the agent showed decide,
+  not the old limit text left on screen. New `fallback.quotaWaitMaxMinutes` (60): overnight, a stage that waited
+  that long ends with its work kept; in the daytime the relay asks. Waiting time no longer counts against the
+  stage's time limit. One notification per wait instead of one a minute.
+- **Real Antigravity quota per group**, project `deny`/`fallback` lists in `.ai/relay-profile.json`, and final chains
+  (`!`): the relay waits rather than silently swapping in a model you didn't choose, and says why.
+- **Stopped means stopped.** A stage the relay gives up on is killed and its work saved as a WIP commit (secrets
+  checked; files that were already uncommitted before the stage are left alone). At 75 % of a stage's time the agent
+  is asked to commit. Finished tabs close. `relay cleanup` clears dead relays. STOP now also ends a quota wait.
+- **Never types into menus.** Before any nudge the relay checks the agent's screen for a menu, picker or question,
+  and after a nudge it checks the model is still the right one.
+- **OpenCode stages** run through `bin/opencode-stage.ps1`: Herdr shows them working, idle or blocked, and OpenCode
+  quits once the stage is done.
+- **Fixes:** the panel could not load project data in 0.4.0 (`protoFile` was missing in `lib.js`); credit errors
+  are caught; a dead relay is no longer shown as running; queue status names the current task and the right agent.
+- **Tests:** the `relay-plans`, `relay-fallback`, `relay-stop` and `relay-opencode` suites now ship with the kit.
+- **Setup**: the kit version is 0.4.1. Your relay-defaults.json is kept; `subscriptions.json` is optional.
+
 ## 0.4.0 (2026-11-27)
 
 **Smart model selection: the planner does the heavy lifting, the relay picks the model, and it learns every day.**

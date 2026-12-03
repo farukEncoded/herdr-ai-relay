@@ -23,7 +23,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$KitVersion = '0.4.0'
+$KitVersion = '0.4.1'
 $Source = $PSScriptRoot
 
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
@@ -35,8 +35,8 @@ $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 # The engine files copied to ~/.agents/protocol (relative paths).
 $PayloadFiles = @('ai-relay.ps1', 'relay-select.ps1', 'setup.ps1', 'AI-PROTOCOL.md', 'RELAY-AGENT.md', 'relay-defaults.json',
-                  'bin\relay.cmd', 'bin\claude-statusline.ps1', 'tools\model-report.ps1', 'tools\usage-refresh.ps1',
-                  'tools\model-scout.mjs', 'tools\model-bench.ps1', 'tools\selection-tuner.ps1', 'tests\relay-select.tests.ps1', 'docs\model-selection.md')
+                  'bin\relay.cmd', 'bin\claude-statusline.ps1', 'bin\opencode-stage.ps1', 'tools\model-report.ps1', 'tools\usage-refresh.ps1',
+                  'tools\model-scout.mjs', 'tools\model-bench.ps1', 'tools\selection-tuner.ps1', 'tests\relay-select.tests.ps1', 'tests\relay-fallback.tests.ps1', 'tests\relay-stop.tests.ps1', 'tests\relay-opencode.tests.ps1', 'tests\relay-plans.tests.ps1', 'subscriptions.example.json', 'docs\model-selection.md')
 # The Windows tasks the 'tasks' step sets up (tools/*.ps1 -Schedule) and Remove deletes.
 $TaskNames = @('AI relay usage refresh', 'AI relay model report')
 # Files the user is expected to edit: never overwritten once they exist.

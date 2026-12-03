@@ -55,6 +55,12 @@ relay before the user answered.
 - Permissions (D-036): projects listed in relay-defaults.json `permissions.skipProjects` start every agent without
   permission checks in the daytime too (as overnight). Never add a project there yourself: only the user does. For
   one run the user may ask for `-SkipPermissions`; `-KeepPermissions` always keeps the checks.
+- Project rules (D-037): `.ai/relay-profile.json` `deny` (e.g. codex except asset tasks) and `fallback` order are the user's;
+  don't change them unless asked. With no allowed agent free a stage waits and says why; tell the user rather than
+  working around it.
+- Tidying up (D-039): never bulk-kill Herdr tabs or terminals yourself. To close a project's finished relay tabs and
+  orphaned stage processes, run `powershell -NoProfile -ExecutionPolicy Bypass -File "{{PROTOCOL_DIR}}\ai-relay.ps1" -Cleanup -Folder "<project root>"`;
+  it refuses while a relay runs there and prints what it closed.
 - Models (D-034, docs/model-selection.md): smart selection = leave out -Model; a profile = `-Profile <name>`; custom =
   `-Model "role=name,..."`. Leave out -Effort when the user kept "recommended". Per stage the relay takes agent, model
   and effort from: a live switch > the task's Relay: line > this run's choices > .ai/relay-profile.json > defaults.
@@ -65,7 +71,8 @@ relay before the user answered.
   starts one effort step lower; the executor never does. Don't promise the user anything beyond that.
 - OpenCode (D-028) runs OpenRouter models: free ones first where relay-defaults.json `opencode.freeModelProjects`
   allows, paid ones within the key's budget. Its cost is measured exactly; `tools/model-report.ps1` shows how every
-  agent and model does (usage/model-report.html). OpenCode can't be a "me" role.
+  agent and model does (usage/model-report.html). OpenCode can't be a "me" role. Its stages show their state in Herdr
+  and OpenCode is quit once the stage is done (D-041).
 - Quota planner (D-029): frontier agents first (codex > claude > antigravity, then opencode); relay stages use Claude
   only up to 75 % of its 5-hour limit (the reviewer up to 90 %), keeping the rest for the user's own Claude chats; an
   agent that probably can't finish a stage is skipped up front; no quota wait lasts over 30 min; when everything is

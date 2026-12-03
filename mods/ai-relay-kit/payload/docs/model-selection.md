@@ -154,6 +154,67 @@ relay explain T-037                                show what each role would get
 
 The stage that is running finishes as it is. The task's `Relay:` line and `.ai/relay-profile.json` are read again before every stage, so editing them also changes the next stage. `status.json` shows each stage's cost, tokens and source (`stages[].source`, for example `task/auto`), the run's `spend`, and waiting `switches`. The model report adds three sections: spend per task, latest stages, and testers that missed.
 
+## 5b. Project rules: deny, fallback, final chains, waiting (D-037)
+
+`.ai/relay-profile.json` can restrict which agents a project uses:
+
+```json
+{
+  "deny": { "codex": "except asset tasks" },
+  "fallback": ["claude:sonnet", "agy:hydrogen"]
+}
+```
+
+- **deny:** a denied agent is never chosen for any stage. That covers task lines, profiles, the project or global fallback, quota switches and takeovers.
+  - Forms: `true` (always), `"except asset tasks"`, `{ "except": ["assets"] }`, or a list like `["codex"]`.
+  - An exception applies when the task's label is that kind. An older task without labels counts as an asset task when its title is about images, icons, logos and the like.
+- **fallback:** when nothing in a stage's chain fits, these are tried in order instead of `relay-defaults.json` `fallback.agents`.
+- **Final chain:** a trailing `!` on a task's role means no fallback beyond what is listed, for example `Relay: reviewer=claude:opus|claude:sonnet!`. Antigravity's in-session model switches also stay within the chain.
+- **Waiting, never a silent swap:** when no allowed agent is free, the stage waits and the panel says why, for example "Waiting: reviewer of T-013 has no allowed agent free (claude:opus: claude is at 80 % of its 5-hour limit; codex denied by the project)". It starts by itself when one is free, or when you `relay switch`, Pause or Stop.
+- **Every choice is explained:** each stage records why its agent was chosen (`stages[].reason`) and whether it ran outside its task's chain (`outsideChain`, with a notification). Both appear in status.json, the stats and the overnight morning report.
+
+**Antigravity's real quota.** `agy -p /usage` gives each model group's 5-hour and weekly quota, with the reset times, without calling a model. The groups are Gemini and Claude/GPT; they reset on different schedules.
+- The relay uses it to decide whether Antigravity can take a stage, and the panel shows bars per group. It is cached for 5 minutes in `usage/antigravity.json`.
+- When a reset time is not known, no window is guessed: the group is marked "reset unknown" and looked at again after `fallback.unknownResetRecheckMinutes` (10).
+- A group's mark is cleared as soon as an Antigravity session works on it again.
+- The stage's model label follows the session's status line, so a `/model` switch you make is recorded.
+- A quota error at Antigravity's prompt counts as a stall within about a minute. The relay switches back once a group has quota and tells the session to carry on, and the stage shows "Waiting for quota: ..." meanwhile.
+
+**Lost relays.** A relay records its process id. If its process dies (its tab or space was closed, or the PC restarted), the 10-minute refresher (`tools/usage-refresh.ps1`) writes `state: "lost"` with the reason into its `status.json`, so scripts see it as well as the panel.
+- A relay started in a Herdr terminal that isn't in any visible tab (for example `hc run --bg`) moves itself into the project's visible "AI Relay" tab.
+
+## 5c. Your plans, and waiting for quota (D-042)
+
+**subscriptions.json** (next to `ai-relay.ps1`; the kit ships `subscriptions.example.json`) says what each of your plans includes:
+
+```json
+{
+  "claude":      { "plan": "Max",    "confirmed": "2026-12-03" },
+  "codex":       { "plan": "Plus",   "confirmed": "2026-12-03" },
+  "antigravity": { "plan": "Gemini", "models": ["hydrogen", "flash"], "groups": { "gemini": ["hydrogen", "flash"] }, "confirmed": "2026-12-03" }
+}
+```
+
+- `models` lists the relay's short names the plan includes; leave it out and every model of that agent counts. `confirmed` is when you last checked. `claude.relayCapPercent` (optional) sets the share of Claude's 5-hour window relay stages may use; without it, `fallback.claudeReservePercent` (75) applies.
+- **Detected on top of it:** `agy -p /usage` lists only the quota groups your Antigravity plan has, so a model whose group is missing counts as not on your plan even without the file. Codex's session files name its plan type.
+- **A model not on your plan is never picked:** not from a chain, not by the automatic fallback, not by Antigravity's in-session switch.
+- **Chains are checked** by `relay explain` and when a queue starts:
+  - PLAN ERROR for a member your plan doesn't include (for example `agy:sonnet` on a Gemini-only plan);
+  - a warning when every member draws on one quota (`agy:hydrogen|agy:flash` share Gemini's), or a final chain has one member;
+  - for a final chain (`!`), a suggestion from another vendor that has quota now.
+- **Plan lines.** The relay start, the overnight pre-flight and `relay explain` print one line per vendor, with the age of every number, for example `Claude Max: 5h ?% (no data since 1 Dec 15:14), week 74%` / `Codex Plus: 5h 7%, week 45% (2 h old)` / `Antigravity Gemini: Gemini 5h 26%, week 39% (now); Claude/GPT models: not on this plan`. A number read before its window last reset, or older than the window, shows as `?%` and counts as unknown, never as current.
+- **Fresh numbers per stage:** when a stage starts, Antigravity's /usage is read again if over 10 minutes old; Claude's and Codex's files are read again.
+
+**Waiting for quota** (B1-B4 of the 3 Dec report):
+- When an agent hits a limit, the next member of the stage's own chain with quota takes over at once, also in a final chain, whose members are its fallbacks. Then an allowed fallback, for a chain that isn't final. A reset due within `fallback.waitMinutes` (20) is waited out first, for up to `maxWaitMinutes` (30).
+- While a stage waits, fresh numbers decide, not the old limit text that stays on the agent's screen. A Codex/Claude reading taken after the limit with room left, or the reset time the agent showed having passed, means "carry on". Each minute the chain is tried again, and the relay says exactly why nobody can take over.
+- A limit message the relay already acted on is not read again while it stays on screen; a new one is.
+- **quotaWaitMaxMinutes** (`fallback.quotaWaitMaxMinutes`, default 60): a stage waits at most this long in all. Overnight it then ends, its work kept as a WIP commit, and the relay goes on. In the daytime it asks: wait more, next stage, or quit. Quota waits don't count against the stage's time limit (`-TimeoutMin`), which counts working time only.
+- **No typing into menus:** before any nudge ("carry on", the 75 % commit nudge, a stall nudge) the relay checks the screen for a menu, picker or question. If one is open, it types nothing, notes it in the stage's record and tells you. After a nudge it checks the model in Codex's or Antigravity's status line against the stage's model.
+- **STOP during a quota wait** ends the stage at once (its work kept) and the relay stops. Otherwise STOP still acts when the stage finishes.
+- A relay whose process is gone is never treated as running, even with a fresh heartbeat. `relay cleanup` marks its `status.json` stopped.
+- **WIP commits** take only paths that were clean when the stage started. Files that were already uncommitted stay as they are, and the note says so.
+
 ## 6. Recommended profiles by project type
 
 These are in `relay-defaults.json` `selection.profiles`. A project can use one, or extend one in `.ai/relay-profile.json`.
@@ -189,6 +250,8 @@ Start new relays without `-Model`, so the profile (not a run-wide model) decides
 - step-down, free-tester escalation, OpenRouter estimates and budget, learned demotion;
 - skipping the executor, on a temp git repo;
 - the switch file, queue task reading, and replacement after a stall.
+
+`tests/relay-plans.tests.ps1` (D-042) covers quota waits from fresh numbers and chain handover, the quota-wait cap, menus and the model check after a nudge, STOP during a wait and dead relays, WIP commits without older dirty files, the queue's task, and subscriptions.json (plans, chain checks, stale numbers).
 
 They load the real functions from the scripts and stub only the quota and network checks. Run them with:
 

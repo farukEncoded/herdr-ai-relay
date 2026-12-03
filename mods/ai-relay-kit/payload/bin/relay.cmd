@@ -7,12 +7,15 @@ rem                     change agent/model/effort for the running relay's next s
 rem   relay switch clear  drop earlier switches
 rem   relay explain [T-037[,T-038]]
 rem                     show which agent, model and effort each role would get, and why (starts nothing)
+rem   relay cleanup [-Folder X]
+rem                     close this project's finished relay tabs and orphaned stage processes
 if /i "%~1"=="overnight" (
   shift
   goto :overnight
 )
 if /i "%~1"=="switch" goto :switch
 if /i "%~1"=="explain" goto :explain
+if /i "%~1"=="cleanup" goto :cleanup
 powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.agents\protocol\ai-relay.ps1" %*
 exit /b %errorlevel%
 
@@ -30,4 +33,8 @@ if "%~2"=="" (
 ) else (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.agents\protocol\ai-relay.ps1" -Explain -Tasks "%~2" %3 %4 %5 %6
 )
+exit /b %errorlevel%
+
+:cleanup
+powershell -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.agents\protocol\ai-relay.ps1" -Cleanup %2 %3
 exit /b %errorlevel%

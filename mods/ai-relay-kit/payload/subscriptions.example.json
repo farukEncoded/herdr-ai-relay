@@ -1,0 +1,20 @@
+{
+  "_doc": "Copy to subscriptions.json (next to ai-relay.ps1) and fill in your own plans. The relay reads it before every stage: a model your plan doesn't include is never picked, and relay explain / the queue start flag chains that name one, or whose members all share one quota. Per vendor: plan = its name; models = the relay's short names the plan includes (leave it out = all of that agent's models); groups = models that share one quota; windows = its usage windows; confirmed = when you last checked; claude.relayCapPercent (optional) = the share of Claude's 5-hour window relay stages may use (default 75). Without this file the relay still detects what it can: agy /usage lists only the quota groups your Antigravity plan has, and Codex reports its plan type. Leave out a vendor you don't use.",
+  "claude": {
+    "plan": "Pro",
+    "windows": ["fiveHour", "week"],
+    "confirmed": "2026-12-03"
+  },
+  "codex": {
+    "plan": "Plus",
+    "windows": ["fiveHour", "week"],
+    "confirmed": "2026-12-03"
+  },
+  "antigravity": {
+    "plan": "Gemini",
+    "models": ["hydrogen", "flash"],
+    "groups": { "gemini": ["hydrogen", "flash"] },
+    "windows": ["fiveHour", "week"],
+    "confirmed": "2026-12-03"
+  }
+}

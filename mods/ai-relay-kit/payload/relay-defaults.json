@@ -37,7 +37,7 @@
     "maxStageMinutes": 180
   },
   "fallback": {
-    "_help": "What the relay does when an agent's plan quota runs out (D-027). enabled: false = only wait, as before. waitMinutes: a limit that resets within this many minutes is waited out; a longer one makes the relay switch. models: each agent's model chain, best first (short names: antigravity hydrogen | flash | opus | sonnet | gpt-oss, claude fable | opus | sonnet | haiku, codex sol | astra | terra | luna). Antigravity's Gemini models (hydrogen, flash) share one quota, so its chain moves to Antigravity's Claude models and GPT-OSS. A model out of quota is switched inside the running session (no work lost); when an agent has no model left, another agent takes over the stage (agents: who to try, in order). basicModels may only test, never plan, build or review. lowerEffortAtPercent: when Claude's or Codex's plan use is at least this high, the roles in lowerEffortRoles start one effort step lower (tester down to low; reviewer only in fix rounds, down to medium). The executor and planner never lose effort. Quota planner (D-029): maxWaitMinutes = no stage waits longer for a quota, then it switches; claudeReservePercent = above this share of Claude's 5-hour limit new stages go to other agents, so your own Claude chats keep working (the judge may use Claude up to judgeClaudePercent); predict = before a stage, skip an agent whose plan probably can't finish it (learned from usage/model-stats.jsonl) when its reset is more than maxWaitMinutes away; allOut 'free-models' = when every agent and the OpenRouter budget are out, go on with free OpenRouter models (any role, flagged), 'wait' = wait for the first reset.",
+    "_help": "What the relay does when an agent's plan quota runs out (D-027). enabled: false = only wait, as before. waitMinutes: a limit that resets within this many minutes is waited out; a longer one makes the relay switch. models: each agent's model chain, best first (short names: antigravity hydrogen | flash | opus | sonnet | gpt-oss, claude fable | opus | sonnet | haiku, codex sol | astra | terra | luna). Antigravity's Gemini models (hydrogen, flash) share one quota, so its chain moves to Antigravity's Claude models and GPT-OSS. A model out of quota is switched inside the running session (no work lost); when an agent has no model left, another agent takes over the stage (agents: who to try, in order). basicModels may only test, never plan, build or review. lowerEffortAtPercent: when Claude's or Codex's plan use is at least this high, the roles in lowerEffortRoles start one effort step lower (tester down to low; reviewer only in fix rounds, down to medium). The executor and planner never lose effort. Quota planner (D-029): maxWaitMinutes = no stage waits longer for a quota, then it switches; claudeReservePercent = above this share of Claude's 5-hour limit new stages go to other agents, so your own Claude chats keep working (the judge may use Claude up to judgeClaudePercent); predict = before a stage, skip an agent whose plan probably can't finish it (learned from usage/model-stats.jsonl) when its reset is more than maxWaitMinutes away; allOut 'free-models' = when every agent and the OpenRouter budget are out, go on with free OpenRouter models (any role, flagged), 'wait' = wait for the first reset. D-037: Antigravity's real quota per model group (Gemini; Claude and GPT) comes from agy -p /usage; when a reset time is unknown nothing is guessed: unknownResetRecheckMinutes = when to look again. A project's .ai/relay-profile.json may deny agents (\"deny\") and replace this agent list (\"fallback\"); with no allowed agent free, a stage waits and says why.",
     "enabled": true,
     "waitMinutes": 20,
     "models": {
@@ -50,6 +50,7 @@
     "lowerEffortAtPercent": 85,
     "lowerEffortRoles": ["tester", "reviewer"],
     "maxWaitMinutes": 30,
+    "unknownResetRecheckMinutes": 10,
     "claudeReservePercent": 75,
     "judgeClaudePercent": 90,
     "predict": true,
@@ -224,6 +225,7 @@
     "typicalTokens": { "planner": 800000, "executor": 3000000, "tester": 1500000, "reviewer": 1000000 },
     "watchdog": { "stallMinutes": { "default": 30, "tester": 15, "reviewer": 20 } },
     "skipExecutorWhenDone": true,
+    "commitNudgeRoles": ["executor"],
     "keepAwake": true
   },
   "permissions": {

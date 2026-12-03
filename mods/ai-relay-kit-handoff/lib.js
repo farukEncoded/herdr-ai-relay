@@ -19,6 +19,8 @@ export const SHARED_SETUP = "ai-relay-kit.setup.changed";
 
 // Where things live on this machine, from the home folder at run time.
 export const protocolDir = () => join(home(), ".agents", "protocol");
+// A file under the protocol folder (the live mods' name for it; the selection tuner and Antigravity quota use it).
+const protoFile = (...p) => join(protocolDir(), ...p);
 export const relayPs1 = () => join(protocolDir(), "ai-relay.ps1");
 export const planUsagePath = () => join(protocolDir(), "usage", "plan.json");
 export const relayDefaultsPath = () => join(protocolDir(), "relay-defaults.json");
@@ -264,7 +266,7 @@ export function parseRelay(text) {
     const stale = !isNaN(updated) && Date.now() - updated > 60000;
     // "waiting": the relay is asking you something in its tab (no heartbeat while it waits).
     const state = (s.state === "running" || s.state === "paused") && stale ? "lost" : s.state;
-    return { ...s, state, live: state === "running" || state === "paused" || state === "waiting" };
+    return { ...s, rawState: s.state, state, live: state === "running" || state === "paused" || state === "waiting" };
   } catch { return null; }
 }
 
@@ -285,15 +287,15 @@ export function relayLine(r) {
 export async function readProject(root, machine) {
   const rd = async (...p) => { try { return await readTextFile(join(root, ".ai", ...p), { on: machine }); } catch { return null; } };
   const glob = async (p) => { try { return await readTextFile(p); } catch { return null; } };
-  const [state, log, relay, plan, outlook, report, scout, tuning, pauseFile, stopFile] = await Promise.all([rd("STATE.md"), rd("LOG.md"), rd("relay", "status.json"),
-    glob(planUsagePath()), glob(outlookPath()), glob(modelReportJsonPath()), glob(scoutPath()), glob(tuningPath()), rd("relay", "PAUSE"), rd("relay", "STOP")]);
+  const [state, log, relay, plan, outlook, report, scout, tuning, pauseFile, stopFile, agyUsage] = await Promise.all([rd("STATE.md"), rd("LOG.md"), rd("relay", "status.json"),
+    glob(planUsagePath()), glob(outlookPath()), glob(modelReportJsonPath()), glob(scoutPath()), glob(tuningPath()), rd("relay", "PAUSE"), rd("relay", "STOP"), glob(protoFile("usage", "antigravity.json"))]);
   if (state == null) return { root, setup: false };
   const st = parseState(state);
   return {
     root, setup: true, updated: st.updated, active: activeAgent(st.active),
     next: items(st.sections["next"]), status: items(st.sections["status"]),
     blockers: items(st.sections["blockers"]),
-    log: parseLog(log, 4), relay: withControls(parseRelay(relay), pauseFile, stopFile), usage: parseJson(plan), outlook: parseJson(outlook),
+    log: parseLog(log, 4), relay: withControls(parseRelay(relay), pauseFile, stopFile), usage: withAgy(parseJson(plan), parseJson(agyUsage)), outlook: parseJson(outlook),
     scout: (() => { const s = parseJson(scout); if (!s) return null;
       const roles = {}; for (const [k, v] of Object.entries(s.roles ?? {})) roles[k] = { first: v.incumbent?.id ?? null, firstScore: v.incumbent?.quality ?? null,
         top: (v.leaderboard ?? []).slice(0, 3).map((x) => ({ id: x.id, q: x.quality, free: x.free, cost: x.costPerStage, measured: x.measured })), trial: v.trial ?? null };
@@ -357,8 +359,16 @@ export async function getReview(space, folder) {
 // Pause and Stop act between stages, so a click shows at once as "pausing / stopping after this stage" (the control
 // file exists while the relay is still running): pausing, stopping. pauseText/stopText = what a control file read gave
 // (null = no file). The relay also reports pauseRequested/stopRequested in its heartbeat.
+// Antigravity's quota per model group (usage/antigravity.json, from agy /usage): used when plan.json lacks it
+// (relays started before 2026-11-27 rewrite plan.json without it).
+export function withAgy(u, a) {
+  if (!a?.groups || (u && u.antigravity)) return u;
+  return { ...(u ?? {}), antigravity: { at: a.at, gemini: a.groups.gemini, other: a.groups.other } };
+}
 export function withControls(r, pauseText, stopText) {
   if (!r) return r;
+  // Relays from before 2026-11-27 write no heartbeat while paused: still paused while their PAUSE file exists.
+  if (r.state === "lost" && r.rawState === "paused" && pauseText != null) r = { ...r, state: "paused", live: true };
   const busy = r.state === "running" || r.state === "waiting";
   return { ...r, pausing: busy && (pauseText != null || Boolean(r.pauseRequested)),
            stopping: (busy || r.state === "paused") && (stopText != null || Boolean(r.stopRequested)) };

@@ -268,7 +268,7 @@ export default class AiProject extends View {
         AGENTS[ag] ? agentIcon(ag, 12) : div().text_size(10).text_color(t.dim).child(ag)));
   }
 
-  // Plan usage bars: Claude / Codex 5-hour and weekly, as last saved; Antigravity keeps no numbers.
+  // Plan usage bars: Claude / Codex 5-hour and weekly, as last saved; Antigravity per model group from its /usage (D-037).
   usageCard(t, u, o) {
     // A window the vendor didn't report (e.g. Claude omits five_hour at times): a dash, never null (null crashes child()).
     const bar = (label, w) => {
@@ -294,7 +294,8 @@ export default class AiProject extends View {
       if (key === "antigravity") {
         const outs = Array.isArray(o?.antigravity) ? o.antigravity : [];
         if (!outs.length) return note(o ? "No outages seen" : "Doesn't report usage; outages show here");
-        const names = outs.map((q) => `${q.model} until ${hhmm(q.until)}`).join(", ");
+        const grp = (m) => (m === "other" ? "Claude/GPT" : m === "gemini" ? "Gemini" : m);
+        const names = outs.map((q) => q.unknown ? `${grp(q.model)} (reset unknown, checked again ${hhmm(q.until)})` : `${grp(q.model)} until ${hhmm(q.until)}`).join(", ");
         return note(`Out: ${names}`, t.ansi3, `Out of quota (the relay switches models or agents): ${names}`);
       }
       if (!x) return div();
@@ -305,13 +306,22 @@ export default class AiProject extends View {
       if (x.safeUntil && x.safeUntil !== "ok") return note(`Safe until ~${hhmm(x.safeUntil)} at this pace${cap}`, t.muted);
       return note(`Safe at this pace${cap}`, t.dim);
     };
+    // Antigravity: one quota per model group (Gemini; Claude and GPT), each with its own 5-hour and weekly window.
+    const agyBars = (data) => {
+      if (!data) return div().text_size(10.5).text_color(t.dim).child("No data yet (read from agy /usage when a relay runs)");
+      const group = (name, g) => !g ? null : v_flex().gap(2)
+        .child(div().text_size(10).text_color(t.dim).child(name))
+        .children([["5 h", g.fiveHour], ["week", g.week]].filter(([, w]) => w && !w.disabled).map(([l, w]) => bar(l, w)));
+      return v_flex().gap(3).children([group("Gemini", data.gemini), group("Claude/GPT", data.other)].filter(Boolean));
+    };
     const vendor = (key, data) => v_flex().gap(3)
       .child(h_flex().gap(6).items_center()
         .child(agentIcon(key, 12))
         .child(div().flex_1().text_size(11.5).text_color(t.foreground).child(AGENT_NAME(key) + (data?.plan ? ` · ${data.plan}` : "")))
         .child(div().text_size(10).text_color(t.dim).child(data?.at ? `as of ${ago(Date.now() - Date.parse(data.at))}` : "")))
-      .child(data ? v_flex().gap(2).child(bar("5 h", data.fiveHour)).child(bar("week", data.week))
-        : key === "antigravity" ? div() : div().text_size(10.5).text_color(t.dim).child("No data yet (updates when a relay runs it)"))
+      .child(key === "antigravity" ? agyBars(data)
+        : data ? v_flex().gap(2).child(bar("5 h", data.fiveHour)).child(bar("week", data.week))
+        : div().text_size(10.5).text_color(t.dim).child("No data yet (updates when a relay runs it)"))
       .child(plannerLine(key));
     // OpenCode on OpenRouter: this period's paid budget against the paced share (weekly by default).
     const openrouter = () => {

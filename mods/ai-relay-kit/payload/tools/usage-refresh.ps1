@@ -2,6 +2,8 @@
 # Every 10 minutes (Windows task 'AI relay usage refresh', set up with -Schedule) it writes, like a running relay does:
 #   usage/plan.json       Claude and Codex plan use (5-hour and weekly windows)
 #   usage/outlook.json    the quota planner's view: reserve, safe-until, Antigravity outages, OpenRouter budget
+#   usage/antigravity.json  Antigravity's quota per model group (agy -p /usage, D-037), when older than 5 minutes
+#   <project>/.ai/relay/status.json  state 'lost' for relays in usage/relays.json whose process died (D-037)
 #   usage/openrouter-models.json (+ the daily price line)   when older than 6 hours
 # It uses the relay's own functions (read from ai-relay.ps1 next to it), so both always agree. Quiet and quick:
 # no network call unless the OpenRouter data is due, and never more than ~1 minute.
@@ -48,3 +50,28 @@ $script:usage = Get-PlanUsage; $script:usageAt = Get-Date
 if (OR-Key) { try { [void](Get-ORModels) } catch {} }   # refreshes the cache (and the daily prices) only when due
 $o = Get-Outlook
 [IO.File]::WriteAllText((Join-Path $script:usageDir 'outlook.json'), ($o | ConvertTo-Json -Compress -Depth 5), $utf8)
+
+# D-037: relays that died (tab or space closed, PC restarted) still say "running" in their status.json. Mark them
+# 'lost' there, so scripts and watchers see it too: state running/paused, no heartbeat for 5+ minutes, and the relay's
+# own process (status.json pid) gone - or, for relays from before 'pid', no heartbeat for an hour.
+$reg = Read-Json (Join-Path $script:usageDir 'relays.json')
+if ($reg) {
+  foreach ($p in $reg.PSObject.Properties) {
+    $sf = Join-Path $p.Name '.ai\relay\status.json'
+    if (-not (Test-Path $sf)) { continue }
+    try {
+      $s = Get-Content $sf -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($s.state -notin @('running', 'paused')) { continue }
+      $age = ((Get-Date) - [datetime]$s.updated).TotalMinutes
+      $alive = $false
+      if ($s.PSObject.Properties['pid'] -and $s.pid) { $proc = Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue; $alive = [bool]$proc -and $proc.ProcessName -match 'powershell|pwsh' }
+      $dead = if ($s.PSObject.Properties['pid'] -and $s.pid) { $age -ge 5 -and -not $alive } else { $age -ge 60 }
+      if (-not $dead) { continue }
+      $s | Add-Member -NotePropertyName stateBefore -NotePropertyValue ([string]$s.state) -Force
+      $s.state = 'lost'
+      $s | Add-Member -NotePropertyName lostAt -NotePropertyValue (Get-Date).ToString('o') -Force
+      $s | Add-Member -NotePropertyName lostReason -NotePropertyValue ("no heartbeat since $(([datetime]$s.updated).ToString('HH:mm'))" + $(if ($s.PSObject.Properties['pid'] -and $s.pid) { "; relay process $($s.pid) is gone" } else { '' })) -Force
+      [IO.File]::WriteAllText($sf, ($s | ConvertTo-Json -Compress -Depth 8), $utf8)
+    } catch {}
+  }
+}
