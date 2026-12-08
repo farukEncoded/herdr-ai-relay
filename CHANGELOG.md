@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-08)
 
 **A team says what it needs, and the relay checks it first.** `team.json` can now name the team protocol it follows
 (`rtp/1`, written down in `docs/team-protocol.md`), the relay versions that can run it, what it provides, and what a
@@ -215,6 +215,10 @@ the `Blocked:` text, why a queue paused for it, and "needs you (N)" in the relay
 - Ending an abandoned stage no longer takes an unrelated process for one of the stage's (Windows reuses process ids, so a
   stranger could be force-closed with it), and waits up to 10 s for its processes to go before saying one still runs.
 - Panel: a level set with `relay quality` is worded in the tooltip, and stage numbers like 40 stay on one line.
+- `relay explain` and `relay resume -Json` work without the Herdr app: they only read and print (runs and clean-up
+  still need it). The kit's CI machines have no Herdr, so three suites failed there.
+- `tests/test-setup.ps1` no longer needs Claude Code, Codex or agy installed to pass.
+- **Setup**: the kit version is 0.6.0.
 
 ## 0.5.3 (2026-12-03)
 
