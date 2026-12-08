@@ -23,9 +23,10 @@ function Throws-Re([string]$name, [string]$pat, [scriptblock]$sb) {
 
 # ---------- load ----------
 . (Join-Path $root 'relay-select.ps1')
+. (Join-Path $root 'relay-teams.ps1')   # Get-Team calls ConvertTo-TeamRoles
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-relay.ps1'), [ref]$null, [ref]$null)
 $want = @('Quote-Arg', 'Invoke-Native', 'Model-Args', 'Sel-Of', 'Get-ProjectProfile', 'Sel-Budget', 'Find-RunTask',
-          'Get-SelLayers', 'Candidate-Fits', 'Get-Demoted', 'Select-StageModel', 'OR-BudgetReason', 'Read-QueueTask',
+          'Get-SelLayers', 'Get-RunQuality', 'Get-QualityTable', 'Quality-Refusal', 'Set-StageQuality', 'Candidate-Fits', 'Get-Demoted', 'Select-StageModel', 'OR-BudgetReason', 'Read-QueueTask',
           'Read-SwitchFile', 'Pick-Replacement', 'Get-Tuning', 'Pool-Headroom', 'Planner-Guide', 'Profile-List',
           'Model-ValueText', 'Read-Json', 'Test-SkipPermissions', 'Agent-Denied', 'Default-Of', 'Get-Team',
           'Role-Kind', 'Role-Has', 'Role-MayFree', 'Team-SelectionLabels', 'Team-Labels',

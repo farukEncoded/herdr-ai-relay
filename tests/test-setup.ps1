@@ -5,6 +5,9 @@ $ErrorActionPreference = 'Stop'
 $kitMods = Join-Path $PSScriptRoot '..\mods' | Resolve-Path
 $fake = Join-Path ([IO.Path]::GetTempPath()) ("airk-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $fake | Out-Null
+# A home needs AppData\Local. Without it a child PowerShell gets an empty LocalApplicationData folder and writes its
+# module analysis cache to a relative path: a stray Microsoft\ folder in whatever folder the test was started from.
+New-Item -ItemType Directory -Path (Join-Path $fake 'AppData\Local') -Force | Out-Null
 $herdr = Join-Path $fake '.config\herdr-app'
 New-Item -ItemType Directory -Path $herdr -Force | Out-Null
 # Pre-existing user files, to check backups and restore.
@@ -24,19 +27,21 @@ function Run([string[]]$a) {
   Write-Host "  $last"
   return ($last | ConvertFrom-Json)
 }
-function Tree { Get-ChildItem -LiteralPath $fake -Recurse -File -Force | Where-Object { $_.FullName -notlike '*\mods\*' } | ForEach-Object { '  ' + $_.FullName.Substring($fake.Length + 1) + "  ($($_.Length) b)" } }
+function Tree { Get-ChildItem -LiteralPath $fake -Recurse -File -Force | Where-Object { $_.FullName -notlike '*\mods\*' -and $_.FullName -notlike "$fake\AppData\*" } | ForEach-Object { '  ' + $_.FullName.Substring($fake.Length + 1) + "  ($($_.Length) b)" } }   # AppData: PowerShell's own cache, not setup's
 
 try {
   $env:USERPROFILE = $fake; $env:HERDR_APP_HOME = $herdr; $env:AI_RELAY_KIT_FAKE_PATH = Join-Path $fake 'fake-path.txt'
 $env:AI_RELAY_KIT_FAKE_TASKS = Join-Path $fake 'fake-tasks'
   $env:CLAUDE_CONFIG_DIR = ''; $env:CODEX_HOME = ''
   Write-Host "Fake home: $fake`n"
+  $lad = [string](@(& powershell -NoProfile -Command "[Environment]::GetFolderPath('LocalApplicationData')")[-1])
+  Check "a child PowerShell has a LocalApplicationData folder (no cache in the current folder)" ([bool]$lad -and [IO.Path]::IsPathRooted($lad))
 
   # Adding the kit = copying every folder in mods/ into the Herdr home (what the agent does per Herdr's AGENTS.md).
   # Setup then runs from there, exactly as the panel runs it.
   New-Item -ItemType Directory -Path (Join-Path $herdr 'mods') -Force | Out-Null
   Copy-Item -Path (Join-Path $kitMods '*') -Destination (Join-Path $herdr 'mods') -Recurse -Force
-  $want = @('ai-relay-kit', 'ai-relay-kit-launcher', 'ai-relay-kit-commands', 'ai-relay-kit-handoff', 'ai-relay-kit-drawer', 'ai-relay-kit-overnight', 'ai-relay-kit-terminals')
+  $want = @('ai-relay-kit', 'ai-relay-kit-launcher', 'ai-relay-kit-commands', 'ai-relay-kit-handoff', 'ai-relay-kit-drawer', 'ai-relay-kit-overnight', 'ai-relay-kit-terminals', 'ai-relay-kit-guide')
   foreach ($m in $want) { Check "mod added: $m (main.js, mod.json, lib.js)" ((Test-Path (Join-Path $herdr "mods\$m\main.js")) -and (Test-Path (Join-Path $herdr "mods\$m\mod.json")) -and (Test-Path (Join-Path $herdr "mods\$m\lib.js"))) }
   Check 'no extra mod folders' (@(Get-ChildItem (Join-Path $herdr 'mods') -Directory).Count -eq $want.Count)
   Check 'relay icon for programs.json is there' (Test-Path (Join-Path $herdr 'mods\ai-relay-kit\icons\relay.svg'))
@@ -53,6 +58,23 @@ $env:AI_RELAY_KIT_FAKE_TASKS = Join-Path $fake 'fake-tasks'
   $r = Run @('-Action', 'install'); Check 'install ok' $r.ok
   $ra = Get-Content (Join-Path $fake '.agents\protocol\RELAY-AGENT.md') -Raw
   Check 'RELAY-AGENT.md has the real path' (($ra -notmatch 'PROTOCOL_DIR') -and $ra.Contains("$fake\.agents\protocol\ai-relay.ps1"))
+  # The installed engine loads and finds the coding pack (a file missing from setup.ps1's list fails here).
+  $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fake '.agents\protocol\ai-relay.ps1') -TeamCmd list -Json -Folder $fake) -join "`n"
+  Check 'installed relay lists the coding team' (($LASTEXITCODE -eq 0) -and ($out -match '"name":\s*"coding"'))
+  $out = (& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fake '.agents\protocol\ai-relay.ps1') -TeamCmd validate -TeamArg (Join-Path $fake '.agents\protocol\teams\coding') -Folder $fake) -join "`n"
+  Check 'installed coding pack validates' ($LASTEXITCODE -eq 0)
+  # setup.ps1's file list is kept by hand: every engine script, bin file and tool the payload ships must be installed
+  # (0.5.x: tools\daily-rollup.ps1 was shipped but not installed, so 'relay report' failed).
+  $payloadDir = Join-Path $herdr 'mods\ai-relay-kit\payload'
+  $shipped = @(Get-ChildItem -LiteralPath $payloadDir -File -Filter '*.ps1' | ForEach-Object { $_.Name }) +
+             @(foreach ($sub in @('bin', 'tools')) { Get-ChildItem -LiteralPath (Join-Path $payloadDir $sub) -File | ForEach-Object { "$sub\$($_.Name)" } })
+  $notInstalled = @($shipped | Where-Object { -not (Test-Path -LiteralPath (Join-Path $fake ".agents\protocol\$_")) })
+  Check "every engine script, bin file and tool is installed$(if ($notInstalled.Count) { ' (missing: ' + ($notInstalled -join ', ') + ')' })" ($notInstalled.Count -eq 0)
+  # The installed day's roll-up runs ('relay report' and the end of every run call it); its usage folder is a temp one.
+  $rollUsage = Join-Path $fake 'rollup-usage'
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $fake '.agents\protocol\tools\daily-rollup.ps1') -Date 2026-12-05 -UsageDir $rollUsage -Quiet
+  Check "installed day's roll-up runs and writes its files" (($LASTEXITCODE -eq 0) -and (Test-Path (Join-Path $rollUsage 'daily\2026-12-05.json')))
+  Remove-Item -LiteralPath $rollUsage -Recurse -Force -ErrorAction SilentlyContinue
   foreach ($a in @('claude', 'codex', 'antigravity', 'opencode')) { $r = Run @('-Action', 'protocol', '-Agent', $a); Check "protocol $a ok" $r.ok }
   Check 'opencode rules file has the protocol' ((Get-Content (Join-Path $fake '.config\opencode\AGENTS.md') -Raw) -match 'AI-PROTOCOL:END')
   $cx = Get-Content (Join-Path $fake '.codex\AGENTS.md') -Raw

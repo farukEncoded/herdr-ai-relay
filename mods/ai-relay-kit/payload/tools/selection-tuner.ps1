@@ -87,8 +87,10 @@ function Get-Units($rows, $misses) {
   $missed = @{}
   foreach ($m in $misses) { $missed["$(if ($m.relay) { $m.relay } else { $m.project })|$($m.task)|$($m.stage)"] = $true }
   $u = @{}
+  $waiting = Get-BlockedStages $rows   # T-027: an attempt that waited for the user is no model's failure
   foreach ($r in $rows) {
     if (-not $r.kind -or -not $r.role -or $r.state -eq 'not needed' -or -not $r.agent) { continue }
+    if ($waiting["$($r.relay)|$($r.task)|$($r.n)"]) { continue }
     $roleKey = Role-KindKey $r
     $key = "$($r.kind)|$roleKey|$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"
     if (-not $u.ContainsKey($key)) { $u[$key] = @{ kind = [string]$r.kind; role = $roleKey; cand = "$($r.agent):$(Short-Model ([string]$r.agent) ([string]$r.model))"; n = 0; ok = 0; stalls = 0; misses = 0; cost = 0.0; costN = 0; minutes = 0.0 } }

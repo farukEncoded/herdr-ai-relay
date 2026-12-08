@@ -1,0 +1,83 @@
+{
+    "tasksRun":  [
+                     {
+                         "task":  "T-001",
+                         "team":  "coding",
+                         "judge":  "reviewer",
+                         "first":  "executor=antigravity,tester=codex,reviewer=claude",
+                         "loop":  "executor=antigravity,tester=codex,reviewer=claude",
+                         "prefix":  "T-001: ",
+                         "context":  "This relay works through a queue of tasks. Your task now is T-001 (.ai/tasks/T-001-x.md): work only on that task. ",
+                         "agents":  "executor=antigravity@high, tester=codex@medium, reviewer=claude:opus@high",
+                         "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                     },
+                     {
+                         "task":  "T-002",
+                         "team":  "coding",
+                         "judge":  "reviewer",
+                         "first":  "executor=codex,tester=claude,reviewer=claude",
+                         "loop":  "executor=codex,tester=claude,reviewer=claude",
+                         "prefix":  "T-002: ",
+                         "context":  "This relay works through a queue of tasks. Your task now is T-002 (.ai/tasks/T-002-x.md): work only on that task. ",
+                         "agents":  "executor=codex:sol@high, tester=claude:haiku@medium, reviewer=claude:opus@high",
+                         "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                     },
+                     {
+                         "task":  "T-003",
+                         "team":  "coding",
+                         "judge":  "reviewer",
+                         "first":  "executor=antigravity,tester=codex,reviewer=claude",
+                         "loop":  "executor=antigravity,tester=codex,reviewer=claude",
+                         "prefix":  "T-003: ",
+                         "context":  "This relay works through a queue of tasks. Your task now is T-003 (.ai/tasks/T-003-x.md): work only on that task. ",
+                         "agents":  "executor=antigravity@high, tester=codex@medium, reviewer=claude:opus@high",
+                         "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                     }
+                 ],
+    "asked":  [
+                  "\nStart this queue? [y]es / [r]e-read task files / [q]uit",
+                  "\nT-002 was not approved. [n]ext task anyway / [q]uit"
+              ],
+    "plan":  [
+                 {
+                     "roles":  "planner=claude",
+                     "label":  "planning the queue",
+                     "context":  "QUEUE MODE: this goal is big, so split it into small tasks that one relay each can finish (one deliverable per task, e.g. static assets in one task, app code in another). Write each as .ai/tasks/T-xxx.md per the protocol, with its Labels line (see above): the relay picks each role\u0027s agent and model (executor, tester, reviewer) from it. Only to override that, add a line \u0027Relay: role=agent:model@effort, ...\u0027 (agents claude, codex, antigravity, opencode; or \u0027Relay: profile=\u003cname\u003e\u0027, profiles: cheap = cheaper models), with the reason in Notes. Agents\u0027 strengths: claude = planning, architecture, code review, tricky logic, writing; codex = static assets (images, icons, illustrations via image generation), scripts, tests; antigravity = app code, UI and full features, refactors. Model value: Opus plans, Sonnet builds. Then write the task ids in the order to run them (dependencies first), one per line, to .ai/relay/queue.txt (that folder is not committed). "
+                 }
+             ],
+    "plannedRun":  [
+                       {
+                           "task":  "T-003",
+                           "team":  "coding",
+                           "judge":  "reviewer",
+                           "first":  "executor=antigravity,tester=codex,reviewer=claude",
+                           "loop":  "executor=antigravity,tester=codex,reviewer=claude",
+                           "prefix":  "T-003: ",
+                           "context":  "This relay works through a queue of tasks. Your task now is T-003 (.ai/tasks/T-003-x.md): work only on that task. ",
+                           "agents":  "executor=antigravity@high, tester=codex@medium, reviewer=claude:opus@high",
+                           "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                       },
+                       {
+                           "task":  "T-001",
+                           "team":  "coding",
+                           "judge":  "reviewer",
+                           "first":  "executor=antigravity,tester=codex,reviewer=claude",
+                           "loop":  "executor=antigravity,tester=codex,reviewer=claude",
+                           "prefix":  "T-001: ",
+                           "context":  "This relay works through a queue of tasks. Your task now is T-001 (.ai/tasks/T-001-x.md): work only on that task. ",
+                           "agents":  "executor=antigravity@high, tester=codex@medium, reviewer=claude:opus@high",
+                           "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                       },
+                       {
+                           "task":  "T-002",
+                           "team":  "coding",
+                           "judge":  "reviewer",
+                           "first":  "executor=codex,tester=claude,reviewer=claude",
+                           "loop":  "executor=codex,tester=claude,reviewer=claude",
+                           "prefix":  "T-002: ",
+                           "context":  "This relay works through a queue of tasks. Your task now is T-002 (.ai/tasks/T-002-x.md): work only on that task. ",
+                           "agents":  "executor=codex:sol@high, tester=claude:haiku@medium, reviewer=claude:opus@high",
+                           "jobs":  "executor = Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes. / planner = Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code. / refiner = Sharpen the task file. / reviewer = Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review. / tester = Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+                       }
+                   ]
+}

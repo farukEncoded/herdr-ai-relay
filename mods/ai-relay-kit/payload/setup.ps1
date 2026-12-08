@@ -36,7 +36,47 @@ $Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 # The engine files copied to ~/.agents/protocol (relative paths).
 $PayloadFiles = @('ai-relay.ps1', 'relay-select.ps1', 'setup.ps1', 'AI-PROTOCOL.md', 'RELAY-AGENT.md', 'relay-defaults.json',
                   'bin\relay.cmd', 'bin\claude-statusline.ps1', 'bin\opencode-stage.ps1', 'tools\model-report.ps1', 'tools\usage-refresh.ps1',
-                  'tools\model-scout.mjs', 'tools\model-bench.ps1', 'tools\selection-tuner.ps1', 'tests\relay-select.tests.ps1', 'tests\relay-fallback.tests.ps1', 'tests\relay-stop.tests.ps1', 'tests\relay-opencode.tests.ps1', 'tests\relay-plans.tests.ps1', 'subscriptions.example.json', 'docs\model-selection.md')
+                  'tools\model-scout.mjs', 'tools\model-bench.ps1', 'tools\selection-tuner.ps1', 'tests\relay-select.tests.ps1', 'tests\relay-fallback.tests.ps1', 'tests\relay-stop.tests.ps1', 'tests\relay-opencode.tests.ps1', 'tests\relay-plans.tests.ps1', 'subscriptions.example.json', 'docs\model-selection.md',
+                  # The engine's version: 'relay --version', and what a team pack's engines.relay is checked against.
+                  'VERSION',
+                  # Team packs: ai-relay.ps1 loads relay-teams.ps1; the coding pack and the template for 'relay team new'.
+                  'relay-teams.ps1', 'teams\team.schema.json', 'teams\_template\team.json', 'teams\_template\CHARTER.md', 'teams\_template\GUIDE.md',
+                  'teams\coding\team.json', 'teams\coding\CHARTER.md', 'teams\coding\GUIDE.md', 'docs\teams.md', 'docs\using-teams.md',
+                  # The team protocol, writing a team, and 'relay team check'.
+                  'docs\team-protocol.md', 'docs\team-authoring.md', 'tests\relay-teamcheck.tests.ps1', 'tests\fixtures\packs-validate-golden.json',
+                  # Several teams in one run: ai-relay.ps1 loads relay-queue.ps1.
+                  'relay-queue.ps1', 'tests\relay-multiteam.tests.ps1', 'tests\fixtures\queue-golden.json',
+                  # Quality levels: their tests, golden picks and selection snapshot.
+                  'tests\relay-quality.tests.ps1', 'tests\fixtures\quality-golden.json', 'tests\fixtures\quality-selection.json',
+                  # Company rules: ai-relay.ps1 loads relay-org.ps1; the org.md template for 'relay org init'.
+                  'relay-org.ps1', 'teams\_template\org.md', 'tests\relay-org.tests.ps1',
+                  # Run reports: ai-relay.ps1 loads relay-report.ps1.
+                  'relay-report.ps1', 'tests\relay-report.tests.ps1',
+                  # The day's roll-up: run at the end of every run and by 'relay report'.
+                  'tools\daily-rollup.ps1', 'tests\relay-rollup.tests.ps1',
+                  # relay config: ai-relay.ps1 loads relay-config.ps1 and relay-config-write.ps1; bin\relay.cmd calls
+                  # bin\config-args.ps1; docs/config.md.
+                  'relay-config.ps1', 'relay-config-write.ps1', 'bin\config-args.ps1', 'docs\config.md', 'tests\relay-config.tests.ps1',
+                  # Asking an agent about the relay: example conversations beside RELAY-AGENT.md, and their tests.
+                  'docs\assistant-scripts.md', 'tests\relay-assistant.tests.ps1',
+                  # relay guide: ai-relay.ps1 loads relay-guide.ps1 for it; docs and tests.
+                  'relay-guide.ps1', 'docs\guide.md', 'tests\relay-guide.tests.ps1',
+                  # Notifications: what the panel shows, and the tests of the lines the relay writes.
+                  'docs\notifications.md', 'tests\relay-notify.tests.ps1',
+                  # Stages that come back after a reboot: ai-relay.ps1 starts Claude and Codex through bin\agent-stage.ps1.
+                  'bin\agent-stage.ps1', 'tests\relay-resume.tests.ps1',
+                  # The relay run that comes back too: ai-relay.ps1 dot-sources relay-runresume.ps1.
+                  'relay-runresume.ps1', 'tests\relay-runresume.tests.ps1', 'tests\fixtures\runresume\golden-calls.json',
+                  # Carrying on a run that did not finish (relay resume) and a Claude stage's own temp folder: ai-relay.ps1 dot-sources both.
+                  'relay-carryon.ps1', 'tests\relay-carryon.tests.ps1', 'relay-stagetemp.ps1', 'tests\relay-stagetemp.tests.ps1',
+                  # Parallel lanes: ai-relay.ps1 dot-sources relay-lanes.ps1; the suites that plan and run lanes.
+                  'relay-lanes.ps1', 'tests\relay-lanes.tests.ps1', 'tests\relay-lanesrun.tests.ps1', 'tests\relay-explain-pools.tests.ps1',
+                  # Our reviewer and tester as hc templates: 'relay templates' (never installed by the setup itself).
+                  'relay-templates.ps1', 'templates\reviewer.md', 'templates\tester.md', 'tests\relay-templates.tests.ps1',
+                  # Other machines: 'relay machine list|check' (read-only; nothing runs on a machine yet); ai-relay.ps1 dot-sources the script.
+                  'relay-machines.ps1', 'bin\machine-args.ps1', 'docs\machines.md', 'tests\relay-machines.tests.ps1',
+                  # Stages on a machine (the machines setting): ai-relay.ps1 dot-sources relay-remote.ps1.
+                  'relay-remote.ps1', 'tests\relay-remote.tests.ps1')
 # The Windows tasks the 'tasks' step sets up (tools/*.ps1 -Schedule) and Remove deletes.
 $TaskNames = @('AI relay usage refresh', 'AI relay model report')
 # Files the user is expected to edit: never overwritten once they exist.
@@ -373,7 +413,7 @@ function Do-Remove {
   if ($engine -and $engine.created -and (Test-Path -LiteralPath $usage)) { Remove-Item -LiteralPath $usage -Recurse -Force }
   Get-ChildItem -LiteralPath $ProtocolDir -Directory -Filter 'backup-ai-relay-kit-*' -ErrorAction SilentlyContinue |
     ForEach-Object { $notes += "kept backups: $($_.FullName)" }
-  foreach ($d in @($BinDir, (Join-Path $ProtocolDir 'tools'), (Join-Path $ProtocolDir 'tests'), (Join-Path $ProtocolDir 'docs'), $ProtocolDir, (Split-Path -Parent $ProtocolDir))) {
+  foreach ($d in @($BinDir, (Join-Path $ProtocolDir 'tools'), (Join-Path $ProtocolDir 'tests\fixtures\runresume'), (Join-Path $ProtocolDir 'tests\fixtures'),(Join-Path $ProtocolDir 'tests'), (Join-Path $ProtocolDir 'docs'), (Join-Path $ProtocolDir 'templates'), (Join-Path $ProtocolDir 'teams\_template'), (Join-Path $ProtocolDir 'teams\coding'), (Join-Path $ProtocolDir 'teams'), $ProtocolDir, (Split-Path -Parent $ProtocolDir))) {
     if ((Test-Path -LiteralPath $d) -and -not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d -Force }
   }
   Out-Result ([ordered]@{ ok = $true; action = 'remove'; notes = $notes })

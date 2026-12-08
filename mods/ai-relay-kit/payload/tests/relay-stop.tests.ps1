@@ -15,7 +15,8 @@ function Check([string]$name, $got, $want) {
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-relay.ps1'), [ref]$null, [ref]$null)
 $want = @('Quote-Arg', 'Invoke-Native', 'Find-Exe', 'Stop-Agent', 'Test-QuotaSignal', 'Get-Porcelain', 'Get-StagePaths', 'Find-Secrets',
           'Save-StageWork', 'End-Stage', 'Select-DoneTabs', 'Invoke-RelayCleanup', 'Get-LiveRelay', 'Porc-Path',
-          'Close-TabsMode', 'Close-StageTab', 'Close-RunTabs', 'Select-OldRelayTabs', 'Close-OwnRelayTab', 'Show-Summary')
+          'Close-TabsMode', 'Close-StageTab', 'Close-RunTabs', 'Get-TypedInfo', 'Get-ClaudeTranscript', 'Test-RealPromptLine', 'Count-RealPrompts', 'Count-Lines', 'Select-OldRelayTabs', 'Close-OwnRelayTab', 'Show-Summary',
+          'ConvertTo-LabelValue', 'Project-Label', 'Get-TerminalRefusal', 'Get-ProjectTerminals')
 foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { if ($f.Name -in $want) { . ([scriptblock]::Create($f.Extent.Text)) } }
 $script:gitExe = (Get-Command git | Select-Object -First 1).Source
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("relay-stop-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -99,7 +100,8 @@ try {
     $script:defs = @{ closeDoneGraceSeconds = 0 }
     function Default-Of($k, $d) { if ($script:defs.ContainsKey($k)) { return $script:defs[$k] }; return $d }
     function Find-Exe { 'hc' }
-    function Invoke-Native($exe, $a, $t) { $script:gets++; if ($script:hcDown) { throw 'hc not reachable' }
+    function Invoke-Native($exe, $a, $t) { if ($a[0] -eq 'wait') { $script:waits++; return @{ Code = 0; Out = '' } }   # T-041
+      $script:gets++; if ($script:hcDown) { throw 'hc not reachable' }
       $st = $(if ($script:working -gt 0) { $script:working--; 'working' } else { 'idle' })
       return @{ Code = 0; Out = (@{ turn = $script:turn; status = @{ app = 'claude-code'; state = $st } } | ConvertTo-Json -Compress) } }
     function Herdr([string[]]$cmdArgs) { $script:herdr += ,($cmdArgs -join ' ') }
@@ -122,9 +124,10 @@ try {
     Check 'closeDoneTabs "run": only at the end of the run (as before)' (& $run @{ n = 7; state = 'done'; here = $false } 't9') ''
     $script:defs.closeDoneTabs = $false
     Check 'closeDoneTabs false: never' (& $run @{ n = 8; state = 'done'; here = $false } 't9') ''
-    $script:defs.Remove('closeDoneTabs'); $script:defs.closeDoneGraceSeconds = 60; $script:working = 2; $script:gets = 0
+    $script:defs.Remove('closeDoneTabs'); $script:defs.closeDoneGraceSeconds = 60; $script:working = 2; $script:gets = 0; $script:waits = 0
     Check 'still working after its marker: waits for it to settle, then closes' (& $run @{ n = 9; state = 'done'; here = $false } 't9') 'do tab.close --id tab-t9 --confirmed true'
     Check '... asking Herdr until it is idle' $script:gets 3
+    Check '... and waiting with hc wait between the looks (T-041)' $script:waits 2
     $script:defs.closeDoneGraceSeconds = 0; $script:tabCount = 2
     Check 'a stage tab you added a pane to stays (review F2)' (& $run @{ n = 10; state = 'done'; here = $false } 't9') ''
     $script:tabCount = 1; $script:hcDown = $true
@@ -139,9 +142,9 @@ try {
       [ordered]@{ n = 4; state = 'skipped'; terminal = 't4'; here = $false }
       [ordered]@{ n = 5; state = 'done'; terminal = ''; here = $false })
     $script:countOf = @{ t3 = 2 }; $script:herdr = @()
-    $endMsg = (Close-RunTabs 6>&1 | Out-String).Trim()
+    $endMsg = (Close-RunTabs 6>&1 | Out-String -Width 500).Trim()
     Check 'run end: closes the done tab still open, not one already closed' ($script:herdr -join ' / ') 'do tab.close --id tab-t1 --confirmed true'
-    Check '... and says what it kept and why' $endMsg 'closed 1 finished stage tab(s); kept stage 4 (skipped), stage 3 (you added a pane).'
+    Check '... and says what it kept and why' $endMsg "closed 1 finished stage tab(s); kept stage 4 (skipped), stage 3 (you added a pane); 'relay cleanup' closes them once the run is over."
     $script:countOf = @{}
 
     # The relay's own tab: an overnight/queue run closes it when it has finished; a daytime one stays.
@@ -227,11 +230,53 @@ try {
   $lines = @($src -split "`r?`n")
   $at = { param($text) for ($k = 0; $k -lt $lines.Count; $k++) { if ($lines[$k] -eq $text) { return $k } }; return -1 }
   $h = & $at 'Write-Host "`nRelay for ''$name''" -ForegroundColor Cyan'
-  Check 'a relay closes earlier AI Relay tabs when it starts' ($h -gt 0 -and $lines[$h + 1].StartsWith('try { Close-OldRelayTabs }')) 'True'
+  # (T-045: not a run that came back after a restart.)
+  Check 'a relay closes earlier AI Relay tabs when it starts' ($h -gt 0 -and $lines[$h + 1].StartsWith('if (-not $ResumeFrom) { try { Close-OldRelayTabs }')) 'True'
   $q = & $at '  Close-OwnRelayTab $true   # D-048: an overnight or queue run leaves nothing running'
   Check 'a queue closes its own tab after its summary' ($q -gt 0 -and $lines[$q - 1] -eq '  Show-Summary') 'True'
   $last = @($lines | Where-Object { $_.Trim() })[-1]
   Check 'a plain run does when it is overnight (its last step)' ($last.StartsWith('Close-OwnRelayTab ([bool]$Overnight)')) 'True'
+
+  # T-026: what End-Stage takes for the stage's processes, and when it says they are gone. No Herdr, no real process: the
+  # process table is stubbed, one table per query (snapshot, orphan search, then each look; the last one repeats).
+  Write-Host "`nT-026: End-Stage counts only its own processes, and waits for them to go" -ForegroundColor Cyan
+  & {
+    function Stop-Agent { }
+    function Start-Sleep { }
+    function Find-Exe { 'hc' }
+    function Invoke-Native($exe, $a, $t) {
+      if ($exe -eq 'taskkill.exe') { $script:taskkilled += [int]$a[1] }
+      $out = $(if ($exe -eq 'hc' -and $a[0] -eq 'get') { $script:hcGet } else { '' })
+      return @{ Code = 0; Out = $out; Err = '' }
+    }
+    function Get-CimInstance { $i = [Math]::Min($script:query, $script:tables.Count - 1); $script:query++; return $script:tables[$i] }
+    $born = (Get-Date).AddMinutes(-10)
+    $proc = { param($id, $parent, $minute) [pscustomobject]@{ ProcessId = $id; ParentProcessId = $parent; CreationDate = $born.AddMinutes($minute); Name = 'x.exe'; CommandLine = '' } }
+    $shellP = & $proc 100 4 5; $agentP = & $proc 101 100 6; $childP = & $proc 102 101 7
+    $end = { param($tables, $hcGet = '{"pid":100}')
+      $script:tables = $tables; $script:query = 0; $script:taskkilled = @(); $script:hcGet = $hcGet
+      return (End-Stage 't1' $false (Get-Date).AddMinutes(-1)) }
+    $up = @($shellP, $agentP, $childP)
+
+    $e = & $end @($up, $up, @())
+    Check 'ends the tree below the terminal''s shell' "$($e.killed) $(($script:taskkilled | Sort-Object) -join ',')" 'True 101,102'
+    # A stranger whose dead parent had the id the new shell got (as csrss or OneDrive could): older than the shell.
+    $stranger = & $proc 50 100 1; $strangersChild = & $proc 51 50 2
+    $e = & $end @(($up + $stranger + $strangersChild), ($up + $stranger + $strangersChild), @($stranger, $strangersChild))
+    Check 'a process older than the shell it names as parent is not touched' "$($e.killed) $(($script:taskkilled | Sort-Object) -join ',')" 'True 101,102'
+    $e = & $end @($up, $up, @((& $proc 101 7 9), (& $proc 102 7 9)))
+    Check 'an id given to another process since is not counted' "$($e.killed)" 'True'
+    $e = & $end @($up, $up, $up, @($agentP), @())
+    Check 'a process that takes a moment to go is waited for' "$($e.killed) $($script:query)" 'True 5'
+    $e = & $end @($up, $up, $up)
+    Check 'one that stays: not killed, after ten more looks' "$($e.killed) $($script:query)" 'False 13'
+    Check '... and named' ([bool]($e.text -match 'STILL RUNNING: pid (?=.*\b100\b)(?=.*\b101\b)(?=.*\b102\b)')) 'True'
+    $e = & $end @($up, $up, @($shellP))
+    Check 'a shell that hc kill left running: not killed' "$($e.killed) $([bool]($e.text -match 'STILL RUNNING: pid 100 '))" 'False True'
+    $idle = & $proc 0 0 0
+    $e = & $end @(@($idle), @($idle), @($idle)) 'not json'
+    Check 'no shell known: nothing ended, the idle process (0) is not taken for it' "$($e.killed) $($script:taskkilled.Count)" 'True 0'
+  }
 
   if (-not $NoLive -and (Get-Command hc -ErrorAction SilentlyContinue)) {
     Write-Host "`nBug 1 (live): a stage that ignores interrupts is ended for good" -ForegroundColor Cyan
@@ -242,16 +287,28 @@ try {
     $name = 'relaystoptest' + (Get-Random)
     $out = (& hc run --bg --name $name powershell -NoExit -ExecutionPolicy Bypass -File $shell 2>&1 | Out-String) | ConvertFrom-Json
     $term = [string]$out.address
-    $t0 = Get-Date; while (-not (Test-Path $childFile) -and ((Get-Date) - $t0).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 500 }
-    $child = [int](Get-Content $childFile); $g = (& hc get $term --json | ConvertFrom-Json); $shellPid = [int]$g.pid
-    $agent = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$shellPid" | ForEach-Object { [int]$_.ProcessId })
-    $e = End-Stage $term $false (Get-Date).AddMinutes(-1)
-    Start-Sleep -Seconds 2
-    Check 'End-Stage reports it killed' $e.killed 'True'
-    Check 'the agent is gone' ([bool](@($agent | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count)) 'False'
-    Check 'what it started (child) is gone' ([bool](Get-Process -Id $child -ErrorAction SilentlyContinue)) 'False'
-    Check 'its terminal is ended (hc kill)' ([bool](Get-Process -Id $shellPid -ErrorAction SilentlyContinue)) 'False'
-    & hc rm $name 2>&1 | Out-Null
+    $child = 0
+    try {
+      # Wait for the child's id to be written, not just for the file (a busy machine is slow to start two PowerShells).
+      $t0 = Get-Date
+      while (-not $child -and ((Get-Date) - $t0).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 500; try { $child = [int](Get-Content $childFile -ErrorAction Stop) } catch {} }
+      $g = (& hc get $term --json | ConvertFrom-Json); $shellPid = [int]$g.pid
+      $agent = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$shellPid" | ForEach-Object { [int]$_.ProcessId })
+      Check 'the agent and its child run before End-Stage' "$([bool]$agent.Count) $([bool]($child -and (Get-Process -Id $child -ErrorAction SilentlyContinue)))" 'True True'
+      $e = End-Stage $term $false (Get-Date).AddMinutes(-1)   # it returns once they are gone, or after 10 s of looking
+      Check 'End-Stage reports it killed' $e.killed 'True'
+      if (-not $e.killed) { Write-Host "       $($e.text)" -ForegroundColor Red }
+      Check 'the agent is gone' ([bool](@($agent | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count)) 'False'
+      Check 'what it started (child) is gone' ([bool](Get-Process -Id $child -ErrorAction SilentlyContinue)) 'False'
+      Check 'its terminal is ended (hc kill)' ([bool](Get-Process -Id $shellPid -ErrorAction SilentlyContinue)) 'False'
+    } finally {
+      if ($child -and (Get-Process -Id $child -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'PING' })) { Stop-Process -Id $child -Force -ErrorAction SilentlyContinue }
+      # hc rm refuses a terminal that still runs (End-Stage failed), and under 'Stop' that message would end the suite
+      # before its summary: end the terminal first (an error when it already ended), then remove it.
+      try { & hc kill $name 2>&1 | Out-Null } catch {}
+      Microsoft.PowerShell.Utility\Start-Sleep -Seconds 1
+      try { & hc rm $name 2>&1 | Out-Null } catch {}
+    }
   } else { Write-Host "`n(live part skipped)" -ForegroundColor DarkGray }
 } finally {
   Get-ChildItem $tmp -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { try { $_.Attributes = 'Normal' } catch {} }

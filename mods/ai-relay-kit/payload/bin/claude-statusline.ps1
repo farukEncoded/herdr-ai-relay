@@ -4,7 +4,13 @@
 #   usage/claude.json              latest plan limits (5-hour / weekly), from any relay Claude session
 #   usage/sessions/<session>.json  this session's tokens, cost and context use
 $ErrorActionPreference = 'SilentlyContinue'
-$raw = [Console]::In.ReadToEnd()
+# Never wait forever: if Claude ends without closing stdin, ReadToEnd would block and the process would hang
+# (one was found hung for 11 hours on 5 Dec). Give the read 5 seconds.
+# [Console]::In.ReadToEndAsync() still blocks in PowerShell 5.1 (a synchronized reader), so read the raw stream.
+$read = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEndAsync()
+# On a timeout end the process itself: Environment.Exit would wait for the blocked read and hang too.
+if (-not $read.Wait(5000)) { [Console]::Out.Write('Claude'); [Console]::Out.Flush(); [Diagnostics.Process]::GetCurrentProcess().Kill() }
+$raw = $read.Result
 try { $s = $raw | ConvertFrom-Json } catch { 'Claude'; exit 0 }
 $dir = Join-Path (Split-Path $PSScriptRoot -Parent) 'usage'
 New-Item -ItemType Directory -Path $dir -Force | Out-Null

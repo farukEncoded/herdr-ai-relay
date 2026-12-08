@@ -33,8 +33,10 @@ You choose which agent plays each role and how hard each one thinks.
 - **A live panel**: the project's Next list, status and recent work, plus the relay's stages with agent, model,
   effort, minutes, tokens and cost. It also shows Claude and Codex plan usage (5-hour and weekly) and has Pause,
   Stop and Make overnight buttons.
-- **Effort and model per role**: *Recommended*, each agent's default, or your own choice per role. The executor
-  always thinks at high effort or above.
+- **One Quality choice**: *Standard*, *High* or *Max* for the whole relay, in the Start dialog or with
+  `relay -Quality`. *Default* leaves it to your settings.
+- **Effort and model per role**: *Recommended*, each agent's default, or your own choice per role (under *Advanced*
+  in the Start dialog). The executor always thinks at high effort or above.
 - **Overnight mode**: run unattended until a time, for a number of cycles, or until done. It works on its own
   branch, a watchdog handles stalls and usage limits, and a report is waiting in the morning. You can **switch a
   relay that is already running** to overnight, or change its limits mid-night.
@@ -63,6 +65,8 @@ You choose which agent plays each role and how hard each one thinks.
   stops any they leave behind.
 - **Survives Herdr restarts**: the relay waits for the window to come back. If an error ever ends a relay, the
   panel says why.
+- **A setup wizard**: while something is still to do, the panel shows **Set up AI Relay (n of 7 done)**: the
+  [`relay guide`](mods/ai-relay-kit/payload/docs/guide.md) steps as a form, ending in a 10-minute sample run.
 - **One click to set up, one click to remove**: the panel's setup screen changes each thing only when you click it,
   keeps backups, and *Remove* undoes everything.
 
@@ -112,10 +116,13 @@ Then open the **AI Relay** panel (it docks on the right; restart Herdr if it doe
 
 ## Quick start
 
+New to it? In a PowerShell tab in your project, type `relay guide`: it checks your agents, plans, project, team and
+Quality one step at a time, and offers a short sample run ([the guide](mods/ai-relay-kit/payload/docs/guide.md)).
+
 1. Open a Herdr space in your project folder. A new project? Click **Set up protocol** in the panel: Claude adds the
    `.ai/` folder.
 2. Press **Ctrl+Alt+R**, write a goal ("a small to-do web app with tags"), and keep the defaults: run type
-   **Full**, the coding team, Recommended effort.
+   **Full**, the coding team, Quality **Default**.
 3. Click **Start relay**. An *AI Relay* tab opens, then one tab per stage. Watch the panel. **Pause** and **Stop**
    take effect between stages, and you can type into any stage's tab.
 4. When the reviewer approves, read `.ai/HANDOFF.md` (Ctrl+Alt+H opens it) and the commits.
@@ -208,7 +215,8 @@ agent's relay setup. It is opt-in per run and never remembered.
 
 **Switch a running relay to overnight** (or change an overnight relay's limits), without restarting it:
 
-- In the panel: **Make overnight** (or **Limits**) on the relay card.
+- In the panel: **Make overnight** (or **Limits**) on the relay card. The box also has a **Quality** row for the rest
+  of the run: *Default* keeps what the relay runs now.
 - In PowerShell, in the project: `relay overnight -Until 09:00 -MaxCycles 5`. `-Until done` means no time limit,
   `-MaxCycles 0` means no cycle limit, and leaving a flag out uses its default.
 - Or ask any agent: "make the running relay overnight until 9, 5 cycles".
@@ -295,9 +303,11 @@ restarted, the relay waits up to 20 minutes for it to come back.
 
 ## Contributing
 
-Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: it covers the layout, the
-rules (PowerShell 5.1, ASCII) and running `tools/check-all.ps1`. [RECIPE.md](RECIPE.md) describes the mods for
-anyone rebuilding them. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Issues and pull requests are welcome, from people and from their AI agents. [CONTRIBUTING.md](CONTRIBUTING.md) opens with a
+five-minute quick start; it also covers the layout, the rules (PowerShell 5.1, ASCII), signing off commits (DCO) and
+running `tools/check-all.ps1`. Every pull request is checked by CI. Larger changes start as an [RFC](rfcs/README.md).
+Report a vulnerability privately: [SECURITY.md](SECURITY.md). Everyone follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+[RECIPE.md](RECIPE.md) describes the mods for anyone rebuilding them. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 

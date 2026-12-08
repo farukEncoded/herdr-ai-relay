@@ -1,0 +1,73 @@
+{
+  "$schema": "../team.schema.json",
+  "name": "_template",
+  "version": "0.1.0",
+  "_use_protocol": "The team contract this pack follows (docs/team-protocol.md). Leave rtp/1.",
+  "protocol": "rtp/1",
+  "_use_license": "SPDX name of your licence, such as MIT or Apache-2.0. LicenseRef-Private: not open.",
+  "license": "LicenseRef-Private",
+  "_use_repository": "Where this pack's source is, and a page about it. Change both, or delete them.",
+  "repository": "https://example.com/your-team-repository",
+  "homepage": "https://example.com/your-team",
+  "_use_authors": "Who wrote it, and search words (lowercase, at most 20).",
+  "authors": [],
+  "keywords": [],
+  "_use_engines": "The relay versions this pack works with. >=0.6.0 means that one or newer (docs/team-authoring.md).",
+  "engines": { "relay": ">=0.6.0" },
+  "_use_provides": "Capabilities (lowercase names such as ad-copy): what the team does for others, which handoffs it accepts ({ \"kind\", \"inputs\" }), and what it may need from other teams.",
+  "provides": [],
+  "accepts": [],
+  "needs": [],
+  "description": "TODO: one line saying what this team makes",
+  "useWhen": [
+    "TODO: the kind of request this team is for, in the words a person would use"
+  ],
+  "roles": [
+    {
+      "role": "planner",
+      "kind": "plan",
+      "agent": "claude",
+      "effort": "high",
+      "once": true,
+      "job": "TODO: what the planner writes into the task file (goal, inputs, what each role makes, a checklist as acceptance criteria). It makes none of the work."
+    },
+    {
+      "role": "maker",
+      "kind": "build",
+      "agent": "claude",
+      "effort": "high",
+      "job": "TODO: what the maker produces, where it saves it, and what it must not do."
+    },
+    {
+      "role": "checker",
+      "kind": "check",
+      "agent": "claude",
+      "effort": "medium",
+      "job": "TODO: what the checker verifies and how, with evidence for every item. It does not edit the work."
+    },
+    {
+      "role": "reviewer",
+      "kind": "judge",
+      "agent": "claude",
+      "effort": "high",
+      "judge": true,
+      "job": "TODO: what the reviewer judges against; approve, or send specific fix notes. It does not edit the work."
+    }
+  ],
+  "quality": {
+    "_help": "Optional (docs/teams.md, Quality per team). default = this team's level when neither the task's Quality: line nor -Quality names one; levels = this team's own cells over the built-in table. Keep or delete.",
+    "levels": {}
+  },
+  "_use_requires": "What a computer needs for this team; 'relay team check <name>' says what is missing. Example tool: { \"name\": \"ffmpeg\", \"exe\": \"ffmpeg\", \"versionArg\": \"-version\", \"install\": { \"windows\": \"winget:Gyan.FFmpeg\" } }. Example env: { \"name\": \"CARTESIA_API_KEY\", \"optional\": true, \"why\": \"AI voice\" }. agents and os: only when the team can't run without them.",
+  "requires": { "tools": [], "env": [], "agents": [], "os": [] },
+  "skills": [],
+  "inputs": [
+    "TODO: what the person must put in the project before the run"
+  ],
+  "outputs": [
+    "TODO: what the team hands over at the end, with file paths"
+  ],
+  "humanGates": [
+    "TODO: every point where a person must act or approve"
+  ]
+}

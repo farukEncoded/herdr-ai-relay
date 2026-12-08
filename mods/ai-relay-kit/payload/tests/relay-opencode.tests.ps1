@@ -21,7 +21,7 @@ ${function:Wrapper-QuoteArg} = ${function:Quote-Arg}
 . (Join-Path $root 'relay-select.ps1')
 $script:teamRoles = @([pscustomobject]@{ role = 'tester'; agent = 'opencode'; effort = 'medium'; once = $false; judge = $false })
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-relay.ps1'), [ref]$null, [ref]$null)
-$want = @('Quote-Arg', 'Invoke-Native', 'Find-Exe', 'Default-Of', 'New-AgentLaunch', 'End-DoneAgent', 'Role-Kind', 'Role-Has')
+$want = @('Quote-Arg', 'Invoke-Native', 'Find-Exe', 'Default-Of', 'New-AgentLaunch', 'End-DoneAgent', 'Role-Kind', 'Role-Has', 'Get-TerminalRefusal', 'Project-Label', 'ConvertTo-LabelValue')
 foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) { if ($f.Name -in $want) { . ([scriptblock]::Create($f.Extent.Text)) } }
 function Model-Args($agent, $m) { if ($m -and $m -ne 'default') { return @('--model', "openrouter/$m") }; return @() }   # stub
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("relay-oc-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))

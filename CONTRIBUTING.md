@@ -1,7 +1,70 @@
 # Contributing
 
-Thanks for helping. Bug reports, fixes and new teams are all welcome. Please open an issue before a large change
-so we can agree on the approach.
+Thanks for helping. Bug reports, fixes, docs and new teams are all welcome, from people and from their AI agents.
+Please open an issue before a large change so we can agree on the approach (a change to the protocol, the team
+schema or a saved setting needs an [RFC](#rfcs) first).
+
+## Quick start (5 minutes)
+
+You need Windows, Windows PowerShell 5.1 (it is built in), Node 22 and git. The Herdr app is optional: without it
+the render checks are skipped (CI has no Herdr either).
+
+1. **Fork** the repository on GitHub and clone your fork:
+   ```powershell
+   git clone https://github.com/<you>/herdr-ai-relay.git
+   cd herdr-ai-relay
+   git switch -c my-change
+   ```
+2. **Change** what you came to change. Engine code is `mods/ai-relay-kit/payload/*.ps1`; the panel and dialogs are
+   the JavaScript mods in `mods/`. [Layout](#layout) says what lives where.
+3. **Check** it. `check-all` takes a few minutes; the second command runs every engine suite and takes 20 to 40
+   minutes, so start it and carry on (CI runs both again on your pull request). For a small change,
+   `-Only <suite>` runs just the suite you touched. Both must end green:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-all.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci-suites.ps1 -Isolate
+   ```
+4. **Commit signed off** (`-s`, see [Sign your commits](#sign-your-commits)) and add one line under "Unreleased" in
+   `CHANGELOG.md`:
+   ```powershell
+   git commit -s -m "Short summary of what and why"
+   git push -u origin my-change
+   ```
+5. **Open the pull request** from your branch and fill in the template. CI runs the same checks on Windows
+   PowerShell 5.1 and PowerShell 7, plus privacy, action-pin and sign-off checks. A maintainer reviews once it is green.
+
+Stuck at any step? Open the pull request as a draft and say where.
+
+## Sign your commits
+
+This project uses the [Developer Certificate of Origin](https://developercertificate.org) (DCO): by adding a
+`Signed-off-by:` line you say you wrote the change, or have the right to submit it, under the project's MIT licence.
+There is no separate agreement to sign. Add the line with `git commit -s`. It must carry the same name and e-mail as the
+commit's author (`git config user.name`, `git config user.email`).
+
+Forgot? The `Privacy, pins, DCO` check names the commits and tells you how to fix them:
+
+```powershell
+git commit --amend -s --no-edit       # only the last commit
+git rebase --signoff origin/main      # every commit of your branch, then push your own branch again with --force-with-lease
+```
+
+An AI agent's commits are signed off by the person who sends the pull request: you take responsibility for what you
+submit.
+
+## What the machines check
+
+Every pull request runs `.github/workflows/ci.yml` on `windows-latest`:
+
+| Job | What |
+|---|---|
+| Windows PowerShell 5.1 | `tools/check-all.ps1`, then `tools/ci-suites.ps1` (the suites listed `run` in `tools/ci-suites.txt`) |
+| PowerShell 7 | the same under `pwsh` |
+| Privacy, pins, DCO | `tools/check-privacy.ps1` (secrets, `.env` files, home paths, e-mail addresses), `tools/check-pins.ps1` (every action pinned by commit sha), `tools/check-dco.ps1` (sign-off) |
+
+The workflow has read-only permissions and uses no secrets. A pull request that changes `.github/` or the checks
+themselves is reviewed by a maintainer with extra care (CODEOWNERS). A new suite goes into `tools/ci-suites.txt`
+(`run`, or `skip <reason>`): `ci-suites.ps1` fails if a suite file is not named there.
 
 ## Layout
 
@@ -15,9 +78,16 @@ mods/ai-relay-kit-handoff/    handoff viewer pane
 mods/ai-relay-kit-drawer/     optional floating relay drawer
 mods/ai-relay-kit-overnight/  Make overnight / Limits box
 mods/ai-relay-kit-terminals/  Terminals and their IDs (Ctrl+Alt+T)
+mods/ai-relay-kit-guide/      Set up AI Relay: the relay guide's steps as a form
 keys.json                     the keys the mods expect (merged into the user's keys.json)
-tests/                        test-setup.ps1, check-setup-render.ps1
-tools/                        sync-lib.ps1, check-all.ps1
+tests/                        test-setup.ps1, check-setup-render.ps1, check-tools.tests.ps1 (tests of the checks)
+mods/ai-relay-kit/payload/tests/   the engine's suites (*.tests.ps1)
+tools/                        sync-lib.ps1, check-all.ps1 and the checks CI runs: check-privacy.ps1, check-pins.ps1,
+                              check-dco.ps1, ci-suites.ps1 (+ ci-suites.txt, the list of suites CI runs)
+.github/                      CI workflow, pull request template, issue templates, CODEOWNERS
+rfcs/                         design proposals for changes everyone feels (see RFCs, below)
+AGENTS.md  CLAUDE.md         the same rules for AI agents working on a pull request
+SECURITY.md  CODE_OF_CONDUCT.md
 RECIPE.md  preview.png        what herdr.dev shows; RECIPE.md is the brief to rebuild the mods from scratch
 ```
 
@@ -39,12 +109,18 @@ plus `herdr.d.ts` and `gpui-kit.d.ts` in the same folder, which Herdr rewrites o
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-all.ps1
    ```
    This runs `node --check` on every `.js` and a parse + ASCII check on every `.ps1`. It also checks the JSON
-   files, confirms the lib.js copies are in sync, and runs `herdr-app check` on each mod. Then it runs both tests:
+   files, the doc links, privacy (`tools/check-privacy.ps1`) and action pins (`tools/check-pins.ps1`), confirms the
+   lib.js copies are in sync, and runs `herdr-app check` on each mod if Herdr is installed. Then it runs the tests:
    - `tests/test-setup.ps1`: adds the mods to a throwaway Herdr home and runs every setup action (detect,
      install, protocol, PATH, programs, remove) against a throwaway user home. It never touches your real home,
      PATH or Herdr folder.
    - `tests/check-setup-render.ps1`: `herdr-app check` renders only a mod's first state, so this renders the
      setup screen in four states, the project view with awkward relay data, and the dialog with Overnight ticked.
+   - `tests/check-tools.tests.ps1`: fixtures for the privacy, DCO and pin checks and the CI list.
+4. If you changed the engine (`payload/*.ps1`), run its suites too. These are the ones CI runs; take away any`n   Herdr or agent on your PATH first so you see what CI sees:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\ci-suites.ps1 -Isolate
+   ```n   (`-Only relay-select` runs one.) Suites that need a live Herdr or agent are left out of CI and listed with the reason in`n   `tools/ci-suites.txt`; run those by hand when you touch what they cover, and say so in the pull request.
 
 ## Rules
 
@@ -104,9 +180,44 @@ These are the choices the relay is built on. If one has to change, say why in th
 
 ## Pull requests
 
-- One topic per pull request; describe what changed and how you tested it (the output of `tools/check-all.ps1`).
+- One topic per pull request; describe what changed and how you tested it (the end of `tools/check-all.ps1`'s output).
+  The pull request template has the checklist: old configs still work, 5.1 tested, docs and CHANGELOG updated, no
+  personal data, live Herdr checks listed, AI-assisted (yes/no).
 - UI changes: add a screenshot (`herdr-app shot`), cropped to the kit's own UI.
 - Update `CHANGELOG.md` under "Unreleased", and `README.md` / `RECIPE.md` when behaviour changes.
+
+## RFCs
+
+A change that decides something for everyone's agents, saved files or teams needs an RFC (a design note reviewed in a
+pull request, with a 7-day comment window) before the code: `AI-PROTOCOL.md`, the team schema, removing or changing a
+config key or command, or what the relay may do without asking. When, and the steps: [rfcs/README.md](rfcs/README.md).
+
+## Versioning and the CHANGELOG
+
+Versions are `MAJOR.MINOR.PATCH` ([semver](https://semver.org)). While the major version is 0, a minor release may
+change things, but **a removal or a changed meaning gets one minor release of warnings first**: the old setting keeps
+working and says what replaces it, and the CHANGELOG lists it under the release. Old `relay-defaults.json`,
+`team.json`, queue and task files keep loading. Every user-visible change gets a line under "Unreleased" in
+`CHANGELOG.md`, written for the user (what they can do now, what they must do), not for the diff.
+
+## AI-assisted contributions
+
+Welcome, under the same checks as everything else. Say so in the pull request (which agent and model). You, the
+person sending it, have read and understood the change, run the checks yourself, and signed off the commits. Point
+your agent at [AGENTS.md](AGENTS.md): it holds these rules in short. An agent must not push to `main`, tag a release,
+or weaken a check to make a build pass.
+
+## Teams
+
+A team (roles, agents, efforts, charter) is a pack: `team.json` + `CHARTER.md` + `GUIDE.md` + skills, checked with
+`relay team validate`. Share teams in the teams repository (linked from the README once it is open) rather than here;
+this repository holds the pack loader, the schema (`teams/team.schema.json`), the template and the built-in `coding`
+team. A change to the schema or loader needs an [RFC](#rfcs).
+
+## Security and conduct
+
+Report a vulnerability privately, never in a public issue: [SECURITY.md](SECURITY.md). Everyone taking part follows
+the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Releasing
 

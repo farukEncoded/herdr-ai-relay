@@ -6,14 +6,18 @@
 // 1/2/3 continue with Claude/Codex/Antigravity, R relay, H handoff, V review, A commands, Esc back.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { agents, focused, theme, run, shared, watchFolder, appHome, home, checking, nextCommand, panes, openOverlay, notify, readTextFile, settings } from "herdr";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import { agents, focused, theme, run, shared, setShared, watchFolder, appHome, home, checking, nextCommand, panes, openOverlay, closeOverlay, props, notify, readTextFile, settings } from "herdr";
 import {
-  AGENTS, AGENT_KEYS, RELAY_ICON, relayIcon, agentIcon, icon, iconButton, pill, tip, roleColor, ago, minutes, relayLine,
+  AGENTS, AGENT_KEYS, RELAY_ICON, relayIcon, agentIcon, icon, iconButton, pill, tip, roleColor, ago, minutes, relayLine, qualityChip, stageNote, transientNote, runQuality,
   activeSpace, spaceDir, findRoot, readProject, join, baseName, samePath, loadRuns,
   continueWith, setupProtocol, getReview, relayControl, openHandoff, openLauncher, openCommands, AGENT_NAME,
   SHARED_FOCUS, focusPanel, onWindows, MOD,
   notifyPath, parseJson, openModelReport, runModelReport, runScout, runTuner, qualifyId,
+  needsYouList, entryNeedsYou, needsYouTip, queueOutcome, laneRows, laneNote, laneOfTask, laneLine, lanesLive, LANE_LIVE,
+  morningCard, readMorning, morningDismissed, dismissMorning, openFile, dailyPath, MORNING_ROWS,
+  relayPs1, runGuide, latestGuide, guideCard, guideOverlay, GUIDE_RESULT, GUIDE_DISMISSED,
+  NOTICES_KEEP, notices, readNoticeSettings, noticeStep, noticesOverlay, noticeTime,
 } from "./lib.js";
 import { Setup } from "./setup.js";
 
@@ -30,10 +34,12 @@ const shortModel = (m) => {
 
 export default class AiProject extends View {
   init(_props, cx) {
+    if (props()?.notices) return this.initNotices(cx);   // the recent notifications, as a dialog (T-012)
     this.key = null;        // space id + folder we last resolved
     this.data = null;       // readProject() result
     this.statusOpen = false;
     this.width = 268;
+    this.scroll = ScrollHandle.new();   // the body's position: "Needs you" brings the relay's queue into view
     this.seenFocus = shared(SHARED_FOCUS) ?? 0;
     this.handle = cx.focus_handle();
     this.setup = new Setup();
@@ -50,6 +56,7 @@ export default class AiProject extends View {
       for (;;) {
         const c = await nextCommand();
         if (c === "focus") { this.handle.focus(); cx.timer.after(30, (cx) => cx.notify()); }
+        else if (c === "notices") this.openNotices(cx);   // a click on the digest toast (T-012)
         else if (c === "panel") focusPanel();
         else if (c === "setup") this.openSetup(cx);
         else this.act(c);
@@ -58,27 +65,137 @@ export default class AiProject extends View {
     });
     // Fallback refresh (remote spaces, reclaimed watches) and the relay's elapsed time / heartbeat.
     cx.timer.every(10000, (cx) => { if (this.data) this.reload(cx); });
-    // Relay notifications (D-030): every relay appends to usage/notify.jsonl; show each new line once as a toast,
-    // whichever project this panel shows. Lines already there when Herdr starts are not shown again.
-    this.notifySeen = null;
-    const pollNotify = () => cx.spawn(async () => {
+    // Relay notifications (D-030): every relay appends to usage/notify.jsonl, whichever project this panel shows.
+    // T-012 (noticeStep in lib.js): a toast for what needs you, the rest collected into a digest. Lines already there
+    // when Herdr starts are not shown again.
+    this.noticeState = null;
+    const pollNotify = () => cx.spawn(async (cx) => {
       let text = null;
       try { text = await readTextFile(notifyPath()); } catch { return; }
-      const items = String(text ?? "").split(/\r?\n/).map(parseJson).filter((x) => x && x.id);
-      if (this.notifySeen === null) { this.notifySeen = new Set(items.map((x) => x.id)); return; }
-      for (const n of items) {
-        if (this.notifySeen.has(n.id)) continue;
-        this.notifySeen.add(n.id);
-        if (Date.now() - Date.parse(n.at) > 15 * 60000) continue;   // stale: don't toast old news
-        notify({ title: String(n.title ?? "AI relay"), body: String(n.body ?? ""), level: n.level ?? "info", timeout: n.level === "error" ? 0 : 12000,
-                 action: n.terminal ? { name: "pane.focus", args: { terminal: n.terminal } } : undefined });
-      }
+      const cfg = await readNoticeSettings();
+      const before = this.noticeState;
+      const r = noticeStep(before, notices(text), Date.now(), cfg);
+      this.noticeState = r.state;
+      for (const toast of r.toasts) notify(toast);
+      if (before?.unread !== r.state.unread || before?.recent.length !== r.state.recent.length) cx.notify();
     });
     pollNotify();
     cx.timer.every(10000, () => pollNotify());
+    // The morning card (T-037): the day's roll-up of every project, whichever one this panel shows.
+    this.loadMorning(cx);
+    cx.timer.every(10000, (cx) => this.loadMorning(cx));
+    // The setup card (T-011): the guide runs once here and on Re-check, never on a timer (it starts PowerShell).
+    this.checkGuide(cx);
+  }
+
+  // 'relay guide -Json' for the shown project (a space on another machine: this computer, no project).
+  checkGuide(cx) {
+    if (this.guideBusy) return;
+    this.guideBusy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const space = activeSpace();
+      const dir = space && !space.machine ? spaceDir(space) : null;
+      let folder = home();
+      try { if (dir) folder = (await findRoot(dir)).root; } catch { /* keep home */ }
+      this.guide = await runGuide(relayPs1(), folder);
+      this.guideBusy = false;
+      cx.notify();
+    });
+  }
+
+  // "Set up AI Relay (n of 7 done)" while agents, plans or the sample run is to do; "couldn't check" when the guide
+  // fails. Dismiss hides it for good ('relay guide' in a terminal still works).
+  guideBox(t, g) {
+    const textBtn = (id, ic, label, action) => h_flex().id(id).h(24).px(8).gap(5).items_center().rounded(6)
+      .border(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(icon(ic, 12)).child(label);
+    const open = () => openOverlay(guideOverlay(this.machine ? null : this.data?.root ?? this.root));
+    return v_flex().id("guide-card").mx(8).mt(8).p(10).gap(5).rounded(9).bg(t.background).border(1).border_color(t.border).flex_none()
+      .child(h_flex().gap(7).items_center()
+        .child(div().text_color(g.failed ? t.ansi3 : t.accent).child(icon("sparkles", 13)))
+        .child(div().flex_1().min_w(0).text_size(12.5).font_medium().text_color(t.foreground).whitespace_normal().child(g.title)))
+      .child(div().id("guide-card-detail").min_w(0).text_size(11).text_color(t.dim).truncate()
+        .tooltip((g.failed ? g.why : g.todo.join(", ")) || "No reason given")
+        .child(g.failed ? g.why || "No reason given" : `To do: ${g.todo.join(", ")}`))
+      .child(h_flex().gap(6).pt(2)
+        .child(g.failed
+          ? textBtn("guide-recheck", "history", this.guideBusy ? "Checking…" : "Re-check", (_e, cx) => this.checkGuide(cx))
+          : textBtn("guide-open", "arrow-right", "Open", open))
+        .child(textBtn("guide-dismiss", "x", "Dismiss", (_e, cx) => { setShared(GUIDE_DISMISSED, true); cx.notify(); })));
+  }
+
+  // usage/daily, today and yesterday (two small files): redraw only when they changed.
+  loadMorning(cx) {
+    cx.spawn(async (cx) => {
+      const files = await readMorning();
+      const sig = JSON.stringify(files);
+      if (sig === this.morningSig) return;
+      this.morningSig = sig;
+      this.morning = files;
+      cx.notify();
+    });
   }
 
   async close() { this.watch?.cancel(); }
+
+  // ---------- notifications (T-012) ----------
+  // The recent list: its own copy of this mod, in a dialog. It polls and toasts nothing.
+  initNotices(cx) {
+    this.listOnly = true;
+    this.overlay = props()?.overlay;
+    this.items = null;
+    if (checking()) return;
+    const load = () => cx.spawn(async (cx) => {
+      let items = [];
+      try { items = notices(await readTextFile(notifyPath())).slice(-NOTICES_KEEP).reverse(); } catch { /* no file yet */ }
+      this.items = items;
+      cx.notify();
+    });
+    load();
+    cx.timer.every(10000, () => load());
+  }
+
+  openNotices(cx) {
+    if (this.noticeState) this.noticeState = { ...this.noticeState, unread: 0 };
+    openOverlay(noticesOverlay());
+    cx.notify();
+  }
+
+  // The header's button: how many lines arrived since you last opened the list. Nothing while the file is empty.
+  noticesButton(t) {
+    const s = this.noticeState;
+    if (!s?.recent.length) return null;
+    return h_flex().id("notices").h(22).px(5).gap(3).items_center().justify_center().rounded(7).flex_none().cursor_pointer()
+      .hover((x) => x.bg(t.hover))
+      .tooltip(s.unread ? `${s.unread} new notification${s.unread === 1 ? "" : "s"}. Click: the recent list.` : "Recent notifications")
+      .on_click((_e, cx) => this.openNotices(cx))
+      .child(div().text_color(t.dim).child(icon("list", 13)))
+      .when(s.unread > 0, (el) => el.child(div().text_size(10.5).text_color(t.foreground).child(s.unread > 99 ? "99+" : String(s.unread))));
+  }
+
+  // Newest first. A row with a terminal focuses it and closes the dialog.
+  noticesView(t) {
+    const DOT = { error: t.blocked, warning: t.ansi3, success: t.ansi2 };
+    const row = (n, i) => v_flex().id(`notice-${i}`).px(14).py(6).gap(2).min_w(0).flex_none().border_b(1).border_color(t.border)
+      .when(Boolean(n.terminal), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click(() => { run("pane.focus", { terminal: n.terminal }); closeOverlay(this.overlay); }))
+      .child(h_flex().gap(7).items_center().min_w(0)
+        .child(div().size(7).rounded(4).flex_none().bg(DOT[n.level] ?? t.accent))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground).child(String(n.title ?? "AI relay")))
+        .when(n.kind === "needs-you", (el) => el.child(pill("needs you", t.ansi3, { h: 14, size: 9, px: 4 })))
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child(noticeTime(n.at))))
+      .when(Boolean(n.body), (el) => el.child(div().pl(14).min_w(0).text_size(11.5).text_color(t.muted).whitespace_normal().child(String(n.body))));
+    const items = this.items ?? [];
+    return v_flex().id("ai-notices").size_full().min_h(0).bg(t.chrome).text_size(13)
+      .child(h_flex().px(14).py(10).gap(8).items_center().flex_none().border_b(1).border_color(t.border)
+        .child(div().flex_1().text_size(13).font_medium().text_color(t.foreground).child("Recent notifications"))
+        .child(iconButton("notices-close", icon("x", 13), "Close", () => closeOverlay(this.overlay), { size: 22 })))
+      .child(v_flex().id("notices-list").flex_1().min_h(0).overflow_y_scrollbar()
+        .when(!items.length, (el) => el.child(div().px(14).py(10).text_size(12).text_color(t.dim)
+          .child(this.items ? "No notifications yet" : "Reading...")))
+        .children(items.map(row)));
+  }
 
   // Re-read the project's files; cheap (three small reads).
   reload(cx) {
@@ -144,6 +261,7 @@ export default class AiProject extends View {
     this.view = "project";
     this.sig = null;
     if (this.root) this.reload(cx);
+    this.checkGuide(cx);   // setup may just have installed or updated the relay
     cx.notify();
   }
 
@@ -247,10 +365,19 @@ export default class AiProject extends View {
     const mins = s.state === "running" && s.started ? Math.floor((Date.now() - Date.parse(s.started)) / 60000) : s.minutes;
     const model = s.here ? "your session" : [s.model !== "default" ? shortModel(s.model) : "", s.effort !== "default" ? s.effort : ""].filter(Boolean).join(" ");
     const use = s.usage ? [s.usage.tokens ? `${kilo(s.usage.tokens)} tok` : "", s.usage.cost ? `$${s.usage.cost.toFixed(2)}` : ""].filter(Boolean).join(" · ") : "";
-    const tipText = [`Stage ${s.n} · ${s.role} · ${AGENT_NAME(s.agent)}${s.here ? " (your own session)" : ""}`, s.label,
+    // The Quality level and why (T-024). High is the usual one: a narrow panel leaves its pill out unless there is a note.
+    const quality = qualityChip(s, t);
+    const memNote = stageNote(s, t);   // T-051: "failed: not enough memory" or a low-memory warning
+    const showLevel = Boolean(quality) && (quality.level !== "high" || Boolean(quality.note) || this.width >= 360);
+    const second = s.secondOpinion === true;
+    const lane = Number.isInteger(s.lane) && s.lane >= 1 ? s.lane : 0;   // T-049: a stage that ran in a lane says which
+    const tipText = [`Stage ${s.n} · ${s.role}${second ? " (second opinion)" : ""} · ${AGENT_NAME(s.agent)}${s.here ? " (your own session)" : ""}`, lane ? `lane ${lane}` : "", s.label,
       `model ${s.model || "default"} · effort ${s.effort || "default"}`, `${mins ?? 0} min${s.by ? ` · done by ${s.by}` : ""}`,
+      quality?.tip ?? "",
       use, s.verdict ? `verdict ${s.verdict}` : "", s.terminal ? `terminal ${qualifyId(this.machine, s.terminal)}` : "",
       Array.isArray(s.cleaned) && s.cleaned.length ? `cleaned up after it: ${s.cleaned.join("; ")}` : "",
+      memNote ? `memory: ${memNote.tip}` : "",
+      transientNote(s) ?? "",
       Array.isArray(s.switches) && s.switches.length ? `quota fallback:\n${s.switches.join("\n")}` : ""].filter(Boolean).join("\n");
     const cleaned = Array.isArray(s.cleaned) && s.cleaned.length > 0;
     const switched = Array.isArray(s.switches) && s.switches.length > 0;
@@ -258,8 +385,17 @@ export default class AiProject extends View {
       .when(Boolean(s.terminal), (el) => el.cursor_pointer().hover((st) => st.bg(t.hover))
         .on_click(() => run("pane.focus", { terminal: s.terminal })))
       .child(h_flex().w(12).flex_none().justify_center().text_color(s.state === "done" ? t.ansi2 : t.dim).child(mark))
-      .child(div().w(14).flex_none().text_size(11).text_color(t.dim).child(String(s.n)))
-      .child(pill(s.role ?? "?", roleColor(s.role, t, kinds[s.role] ?? s.roleKind), { h: 16, size: 10, px: 5 }))
+      // At least 14 px, and never wrapped: a long run's stage 40 or 100 stays on one line (T-024 R3).
+      .child(div().min_w(14).flex_none().whitespace_nowrap().text_size(11).text_color(t.dim).child(String(s.n)))
+      .when(lane > 0, (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi4).child(`L${lane}`)))
+      // A stage of a multi-team relay carries its own team and role kind (T-007); older entries use config.kinds.
+      .child(pill(s.role ?? "?", roleColor(s.role, t, (s.team ? s.kind : "") || (kinds[s.role] ?? s.roleKind)), { h: 16, size: 10, px: 5 }))
+      .when(second, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(this.width >= 360 ? "(second opinion)" : "(2nd)")))
+      // A dot on the pill: the relay noted why (its tooltip says it).
+      .when(showLevel, (el) => el.child(pill(quality.text, quality.color, { h: 14, size: 9, px: 4, dot: Boolean(quality.note) })
+        .id(`quality-${s.n}`).tooltip(quality.tip || `Quality ${quality.text}`)))
+      .when(Boolean(memNote), (el) => el.child(pill(this.width >= 360 ? memNote.text : memNote.short, memNote.color, { h: 14, size: 9, px: 4, dot: memNote.warn })
+        .id(`memory-${s.n}`).tooltip(memNote.tip)))
       .when(Boolean(AGENTS[s.agent]), (el) => el.child(agentIcon(s.agent, 12)))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(current ? t.foreground : t.muted).child(model))
       .when(s.verdict === "CHANGES_REQUESTED", (el) => el.child(div().flex_none().size(6).rounded(3).bg(t.ansi3)))
@@ -271,22 +407,102 @@ export default class AiProject extends View {
         .child([this.width >= 360 ? use.split(" · ")[0] : "", `${Math.round(mins ?? 0)}m`].filter(Boolean).join(" · ")));
   }
 
-  // One queued task: state, id, title, and the agents its Relay: line chose.
-  queueRow(t, q, i, kinds = {}) {
-    const color = q.state === "done" ? t.ansi2 : q.state === "running" ? t.accent : q.state === "pending" ? t.dim : t.ansi3;
+  // One queued task: state, id, title, and the agents its Relay: line chose. In a queue with several teams (T-007) a
+  // task of another team than the run's shows its team, and a blocked one says what it waits for. A task that waits
+  // for YOU (T-027) says "needs you" and has its Blocked: text on a second line.
+  queueRow(t, q, i, kinds = {}, runTeam = "", lane = "", outcomes = null, live = true) {
+    const needs = entryNeedsYou(q);
+    // T-052 (D-099): a task that did not get through reads "unfinished" (its own mark and hover line); "not approved" stays for CHANGES_REQUESTED.
+    const oc = queueOutcome(q, outcomes, live);
+    const unfinished = oc.state === "unfinished" && !needs;
+    const blocked = q.state === "blocked" && !needs;   // waits for another task
+    const why = needs ? String(q.why ?? "") : "";
+    const color = q.state === "done" ? t.ansi2 : q.state === "running" ? t.accent : q.state === "pending" ? t.dim : blocked ? t.blocked : t.ansi3;
+    const own = q.kinds && Object.keys(q.kinds).length ? q.kinds : kinds;
+    const other = q.team && runTeam && q.team !== runTeam ? q.team : "";
+    const deps = [].concat(q.depends ?? []).filter(Boolean);
     const mark = q.state === "done" ? icon("check", 11) : q.state === "running"
       ? div().size(7).rounded(4).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 1100 })
-      : q.state === "pending" ? div().size(6).rounded(3).border(1).border_color(t.dim) : icon("x", 11);
+      : q.state === "pending" ? div().size(6).rounded(3).border(1).border_color(t.dim) : icon(needs ? "activity" : unfinished ? "history" : blocked ? "pause" : "x", 11);
     const agents = String(q.agents ?? "").split(",").map((p) => p.split("=").map((x) => x.trim())).filter((kv) => kv.length === 2);
-    return h_flex().id(`queue-${i}`).h(22).gap(6).items_center().min_w(0).rounded(5)
-      .tooltip([`${q.id} · ${q.title}`, `state: ${q.state}${q.verdict ? ` · ${q.verdict}` : ""}${q.rounds ? ` · ${q.rounds} fix round(s)` : ""}`,
-        `agents: ${q.agents}`, q.file ? `.ai/tasks/${q.file}` : ""].filter(Boolean).join("\n"))
+    const hover = [`${q.id} · ${q.title}`, unfinished ? `${oc.text || "unfinished"}${q.rounds ? ` · ${q.rounds} fix round(s)` : ""}` : `state: ${q.state}${q.verdict ? ` · ${q.verdict}` : ""}${q.rounds ? ` · ${q.rounds} fix round(s)` : ""}`, lane ? `runs in lane ${lane.slice(1)}` : "",
+      q.team ? `team: ${q.team}` : "", deps.length ? `after: ${deps.join(", ")}` : "", q.handoff ? `from handoff ${q.handoff}` : "",
+      needs ? (why ? `needs you: ${why}${q.blockedBy ? ` (set by ${q.blockedBy})` : ""}` : "") : unfinished ? "" : q.why ? `${q.state}: ${q.why}` : "",
+      q.agents ? `agents: ${q.agents}` : "", q.file ? `.ai/tasks/${q.file}` : ""].filter(Boolean).join("\n");
+    const cells = (line) => line
       .child(h_flex().w(12).flex_none().justify_center().text_color(color).child(mark))
       .child(div().flex_none().text_size(11).text_color(q.state === "running" ? t.foreground : t.muted).child(String(q.id ?? "")))
+      .when(Boolean(lane), (el) => el.child(div().flex_none().text_size(10).text_color(t.ansi4).child(lane)))
+      .when(Boolean(other), (el) => el.child(pill(other, t.ansi4, { h: 14, size: 9, px: 4 })))
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(String(q.title ?? "").replace(q.id, "").trim()))
-      // The build roles' agents (status.json config.kinds, D-040; old relays: the executor), or all when few.
-      .children(agents.filter(([role]) => (kinds[role] ?? (role === "executor" ? "build" : "")) === "build" || agents.length <= 2).map(([role, ag]) =>
+      .when(needs, (el) => el.child(pill("needs you", t.ansi3, { h: 14, size: 9, px: 4 })))
+      .when(unfinished, (el) => el.child(pill("unfinished", t.ansi3, { h: 14, size: 9, px: 4 })))
+      // The build roles' agents (the task's team kinds, else status.json config.kinds, D-040; old relays: the
+      // executor), or all when few.
+      .children(agents.filter(([role]) => (own[role] ?? (role === "executor" ? "build" : "")) === "build" || agents.length <= 2).map(([role, ag]) =>
         AGENTS[ag] ? agentIcon(ag, 12) : div().text_size(10).text_color(t.dim).child(ag)));
+    if (!needs) return cells(h_flex().id(`queue-${i}`).h(22).gap(6).items_center().min_w(0).rounded(5).tooltip(hover));
+    return v_flex().id(`queue-${i}`).min_w(0).rounded(5).tooltip(hover)
+      .child(cells(h_flex().h(22).gap(6).items_center().min_w(0)))
+      // Under the id: what to do, cut to one line (the tooltip has all of it).
+      .when(Boolean(why), (el) => el.child(div().pl(18).min_w(0).truncate().text_size(11).text_color(t.ansi3).child(why)));
+  }
+
+  // "Needs you (N)" above the panel's body while a task waits for you (T-027): it stays in view while you scroll, and
+  // a click brings the relay card, which holds the queue, back into view. Nothing when no task waits.
+  needsLine(t, r) {
+    const list = needsYouList(r);
+    if (!list.length) return null;
+    const at = hhmm(r.updated);
+    return h_flex().id("needs-you").mx(8).mb(2).px(6).h(26).gap(7).items_center().min_w(0).flex_none().rounded(7)
+      .bg(t.ansi3 + "1f").cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip([needsYouTip(list), `${at ? `From the relay's status at ${at}. ` : ""}Click: show the relay's card.`].join("\n"))
+      .on_click((_e, cx) => { this.scroll?.scroll_to_item(this.relayRow ?? 0); cx.notify(); })
+      .child(pill(`Needs you (${list.length})`, t.ansi3))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground)
+        .child(list[0].why ? `${list[0].task}: ${list[0].why}` : list[0].task));
+  }
+
+  // The morning card (T-037, D-045), at the top of the body: what needs you per project and task (a click opens that
+  // project's report), what got done, and the day page. Dismiss hides it for that day's roll-up only.
+  morningBox(t, m) {
+    const plural = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
+    const day = () => openFile(dailyPath(m.date, "md"));
+    const textBtn = (id, ic, label, action) => h_flex().id(id).h(24).px(8).gap(5).items_center().rounded(6)
+      .border(1).border_color(t.border).text_size(11.5).text_color(t.muted).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(action).child(icon(ic, 12)).child(label);
+    const row = (n, i) => {
+      const who = [n.project, n.task].filter(Boolean).join(" · ") + (n.alsoDone ? " (also done)" : "");
+      const hover = [[n.project, n.team, n.task].filter(Boolean).join(" · "), n.why,
+        n.alsoDone ? "Also listed as done that day: it may be finished by now." : "",
+        n.report ? "Click: open the project's report." : ""].filter(Boolean).join("\n");
+      return div().id(`morning-need-${i}`).min_w(0).truncate().rounded(4).text_size(11)
+        .text_color(n.alsoDone ? t.muted : t.foreground).tooltip(hover)
+        .when(Boolean(n.report), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(() => openFile(n.report)))
+        .child([who, n.why].filter(Boolean).join(": "));
+    };
+    const more = m.needs.length - MORNING_ROWS;
+    return v_flex().id("morning-card").mx(8).mt(8).p(10).gap(5).rounded(9).bg(t.background).border(1).border_color(t.border).flex_none()
+      .child(h_flex().gap(7).items_center()
+        .child(div().text_color(t.accent).child(icon("history", 13)))
+        .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(m.title))
+        .child(div().flex_1())
+        .child(div().text_size(10.5).text_color(t.dim).child(m.date)))
+      .when(m.needs.length > 0, (el) => el
+        .child(h_flex().child(pill(`Needs you (${m.needs.length})`, t.ansi3)))
+        .children(m.needs.slice(0, MORNING_ROWS).map(row))
+        .when(more > 0, (el2) => el2.child(div().id("morning-more").text_size(11).text_color(t.dim).cursor_pointer()
+          .hover((s) => s.text_color(t.foreground)).tooltip("Open the day page").on_click(day).child(`and ${more} more`))))
+      .when(m.done > 0, (el) => el.child(div().text_size(11).text_color(t.muted).whitespace_normal()
+        .child(`Done: ${plural(m.done, "task")} in ${plural(m.projects, "project")}`)))
+      // T-052 (D-099): tasks that did not get through (a STOP, a failed stage) are "unfinished"; "not approved" is only for tasks the judge sent back.
+      .when(m.unfinished > 0, (el) => el.child(div().id("morning-unfinished").text_size(11).text_color(t.ansi3).cursor_default()
+        .tooltip([...m.unfinishedTasks.slice(0, 8).map((x) => `${[x.project, x.task].filter(Boolean).join(" ")}: ${x.why}`), "Carry on: type `relay resume` in that project's folder."].join("\n"))
+        .child(`${plural(m.unfinished, "task")} unfinished`)))
+      .when(m.notApproved > 0, (el) => el.child(div().text_size(11).text_color(t.ansi3).child(`${plural(m.notApproved, "task")} not approved`)))
+      .child(h_flex().gap(6).pt(2)
+        .child(textBtn("morning-open", "handoff", "Open day page", day))
+        .child(textBtn("morning-dismiss", "x", "Dismiss", (_e, cx) => { dismissMorning(m.date); cx.notify(); })));
   }
 
   // Plan usage bars: Claude / Codex 5-hour and weekly, as last saved; Antigravity per model group from its /usage (D-037).
@@ -447,6 +663,33 @@ export default class AiProject extends View {
           .child(btn(`tprop-no-${i}`, "Dismiss 30 days", () => act(["-Dismiss", p.id]))))));
   }
 
+  // The lanes of a run that uses them (T-049, D-077): a header ("Lanes", and "2 lanes running" when more than one works) and
+  // one row per lane: its mark, L<k>, the task, the stage's role and agent. A task held for room says it waits.
+  lanesBlock(t, r) {
+    const rows = laneRows(r);
+    const note = laneNote(r);
+    const row = (l) => {
+      const s = l.stage;
+      const live = LANE_LIVE.includes(l.state);
+      const color = live ? t.accent : l.state === "merged" ? t.ansi2 : l.state === "held" ? t.dim : t.ansi3;
+      const mark = live ? div().size(7).rounded(4).bg(t.accent).loop("opacity", { from: 0.35, to: 1, period: 1100 })
+        : l.state === "merged" ? icon("check", 11) : l.state === "held" ? div().size(6).rounded(3).border(1).border_color(t.dim) : icon("x", 11);
+      return h_flex().id(`lane-${l.lane}-${l.task}`).h(22).gap(6).items_center().min_w(0).rounded(5).tooltip(laneLine(l))
+        .child(h_flex().w(12).flex_none().justify_center().text_color(color).child(mark))
+        .child(div().flex_none().text_size(11).text_color(t.ansi4).child(l.lane >= 1 ? `L${l.lane}` : "wait"))
+        .child(div().flex_none().text_size(11).text_color(live ? t.foreground : t.muted).child(l.task))
+        .when(live && Boolean(s?.role), (el) => el.child(pill(s.role, roleColor(s.role, t, (r.config?.kinds ?? {})[s.role]), { h: 16, size: 10, px: 5 })))
+        .when(live && Boolean(AGENTS[s?.agent]), (el) => el.child(agentIcon(s.agent, 12)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(live ? (s?.round > 0 ? `fix round ${s.round}` : String(s?.label ?? "")) : l.state === "held" ? "waits for a lane" : l.state));
+    };
+    return v_flex().gap(1)
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(10.5).text_color(t.dim).child("Lanes"))
+        .when(Boolean(note), (el) => el.child(pill(note, t.accent, { h: 14, size: 9, px: 4 }))))
+      .children(rows.map(row));
+  }
+
   relayCard(t, r) {
     // A Pause or Stop click takes effect between stages: show it at once ("pausing/stopping after this stage").
     const stateText = r.stopping ? "Stopping after this stage" : r.pausing ? "Pausing after this stage"
@@ -502,6 +745,11 @@ export default class AiProject extends View {
         .bg(t.ansi3 + "1f").cursor_pointer().on_click(() => this.act("goto-relay")).tooltip("Open the AI Relay tab to answer")
         .child(div().text_color(t.ansi3).child(icon("activity", 12)))
         .child(div().flex_1().min_w(0).whitespace_normal().text_size(11).text_color(t.foreground).child(r.waiting))))
+      // A queue that paused because tasks wait for you: what to do, then Resume (T-027).
+      .when(r.state === "paused" && Boolean(r.waiting) && needsYouList(r).length > 0, (el) => el.child(h_flex().id("relay-paused-why").gap(6).p(6).rounded(6)
+        .bg(t.ansi3 + "1f").tooltip(String(r.waiting))
+        .child(div().text_color(t.ansi3).child(icon("activity", 12)))
+        .child(div().flex_1().min_w(0).whitespace_normal().text_size(11).text_color(t.foreground).child(String(r.waiting).slice(0, 320)))))
       // Progress and totals: "3 of up to 13 stages · 1 h 12 min · 412k tok · $1.80".
       .when(stages.length > 0, (el) => el.child(div().text_size(11).text_color(t.dim).whitespace_normal()
         .child([queue.length ? `${queue.filter((q) => q.state === "done").length} of ${queue.length} tasks done · ${done} stages`
@@ -510,7 +758,9 @@ export default class AiProject extends View {
       // Queue mode: one row per task with its agents, then the stages of the current (or last) task.
       .when(queue.length > 0, (el) => el.child(v_flex().gap(1)
         .child(div().text_size(10.5).text_color(t.dim).child(`Queue · task ${Math.max(1, queue.findIndex((q) => q.id === r.currentTask) + 1 || queue.filter((q) => q.state !== "pending").length)} of ${queue.length}`))
-        .children(queue.map((q, i) => this.queueRow(t, q, i, r.config?.kinds ?? {})))))
+        .children(queue.map((q, i) => this.queueRow(t, q, i, r.config?.kinds ?? {}, r.config?.team ?? "", laneOfTask(r, q.id), r.queueOutcomes ?? null, Boolean(r.live))))))
+      // Parallel lanes (T-049): one row per lane, and "2 lanes running" while more than one works. Nothing without lanes.
+      .when(laneRows(r).length > 0, (el) => el.child(this.lanesBlock(t, r)))
       .when(stages.length > 0, (el) => el.child(v_flex().gap(1)
         .children((queue.length ? stages.filter((s) => s.task === (r.currentTask || stages[stages.length - 1].task)) : stages)
           .map((s) => this.stageRow(t, s, s.n === r.stage && r.live, r.config?.kinds ?? {})))))
@@ -526,7 +776,12 @@ export default class AiProject extends View {
           : r.pausing
             ? textBtn("relay-resume", "play", "Don't pause", () => this.act("resume"))
             : textBtn("relay-pause", "pause", "Pause", () => this.act("pause")))
-        .child(r.stopping
+        .child(r.stopping && lanesLive(r) > 0
+          // T-049 (T-047 O6): once lanes run, a Stop can't be taken back (the lanes keep their own STOP), so no button.
+          ? h_flex().id("relay-stop-final").h(24).px(8).gap(5).items_center().rounded(6).border(1).border_color(t.border).text_size(11.5).text_color(t.dim)
+            .tooltip("Lanes are running: a Stop can't be taken back now. Each lane ends its stage, then the relay stops (branches are kept).")
+            .child(icon("stop", 12)).child("Stop is final")
+          : r.stopping
           ? textBtn("relay-unstop", "play", "Don't stop", () => this.act("unstop"))
           : textBtn("relay-stop", "stop", "Stop", () => this.act("stop"), true))
         // Switch this running relay to overnight mode, or change an overnight relay's limits: opens a small box
@@ -540,8 +795,8 @@ export default class AiProject extends View {
             .child(icon("history", 12)).child("Overnight n/a")
           : h_flex().id("relay-night-btn").h(24).px(8).gap(5).items_center().rounded(6)
           .border(1).border_color(t.ansi4).text_size(11.5).text_color(t.ansi4).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click(() => openOverlay({ mod: MOD.overnight, kind: "dialog", width: 520, height: 400,
-            props: { folder: this.data?.root, overnight: Boolean(r.overnight), until: r.until, maxCycles: r.maxCycles, queue: Boolean(r.queueMode) } }))
+          .on_click(() => openOverlay({ mod: MOD.overnight, kind: "dialog", width: 520, height: 500,
+            props: { folder: this.data?.root, overnight: Boolean(r.overnight), until: r.until, maxCycles: r.maxCycles, queue: Boolean(r.queueMode), ...runQuality(r) } }))
           .tooltip(r.overnight ? "Change when this overnight relay stops (a time, a cycle count, or until done)."
             : "Make this relay run unattended: choose until when (a time, cycles, or until done). No more questions, ALL agent permissions " +
               "skipped from the next stage on, a new git branch, the watchdog. The agent already running keeps its own mode.")
@@ -566,6 +821,14 @@ export default class AiProject extends View {
   full(t) {
     const d = this.data;
     const rows = [];
+    // The morning card is about every project, so it shows whatever this panel holds. No roll-up: no row.
+    const morning = morningCard(this.morning, morningDismissed());
+    if (morning) rows.push(this.morningBox(t, morning));
+    // The setup card (T-011), also about this computer rather than this project. Nothing to do: no row.
+    // Not before the relay files are installed: the setup screen comes first.
+    const guide = this.setup.info && !this.setup.info.installed ? null
+      : guideCard(latestGuide(this.guide, shared(GUIDE_RESULT)), shared(GUIDE_DISMISSED));
+    if (guide) rows.push(this.guideBox(t, guide));
     if (!d) {
       rows.push(div().px(16).pt(8).text_size(12).text_color(t.dim).child(this.root || !activeSpace() ? (activeSpace() ? "Reading…" : "No space open") : "Reading…"));
       return rows;
@@ -577,6 +840,7 @@ export default class AiProject extends View {
       .bg(t.accent + "1f").cursor_pointer().on_click((_e, cx) => this.openSetup(cx))
       .child(div().text_color(t.accent).child(icon("sparkles", 13)))
       .child(div().flex_1().text_size(11.5).text_color(t.foreground).child("Relay files can be updated: open setup")));
+    this.relayRow = rows.length;
     if (d.relay) rows.push(this.relayCard(t, d.relay));
     rows.push(this.section(t, "sec-usage", "Plan usage"));
     rows.push(this.usageCard(t, d.usage, d.outlook));
@@ -648,6 +912,7 @@ export default class AiProject extends View {
 
   render(cx) {
     const t = theme();
+    if (this.listOnly) return this.noticesView(t);
     const space = activeSpace();
     this.resolve(cx, space, spaceDir(space));
     const ask = shared(SHARED_FOCUS) ?? 0;
@@ -662,14 +927,18 @@ export default class AiProject extends View {
       .children(this.setup.render(t, cx, { home: home(), onClose: (_e, cx) => this.closeSetup(cx) })));
     if (narrow) return root.child(this.rail(t, chip));
     const name = this.data?.setup ? baseName(this.data.root) : space?.name ?? "";
+    const needs = this.needsLine(t, this.data?.relay);
+    const bell = this.noticesButton(t);
     return root
       .child(h_flex().px(16).pt(14).pb(5).h(41).gap(8).items_center().flex_none()
         .child(div().text_size(11.5).font_medium().text_color(t.dim).flex_none().child("Project"))
         .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(name))
         .when(Boolean(chip), (el) => el.child(pill(chip.text, chip.color, { dot: chip.dot, pulse: chip.pulse })))
+        .when(Boolean(bell), (el) => el.child(bell))
         .child(iconButton("ai-commands", icon("command", 13), tip("AI commands", "commands"), () => this.act("commands"), { size: 22 }))
         .when(onWindows(), (el) => el.child(iconButton("ai-setup", icon("sparkles", 13), "Set up AI relay (install, update, remove)", (_e, cx) => this.openSetup(cx), { size: 22 }))))
-      .child(v_flex().id("ai-body").flex_1().min_h(0).overflow_y_scrollbar().children(this.full(t)))
+      .when(Boolean(needs), (el) => el.child(needs))
+      .child(v_flex().id("ai-body").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).children(this.full(t)))
       .when(focusedNow, (el) => el.child(div().flex_none().px(16).py(5).border_t(1).border_color(t.border).text_size(10.5).text_color(t.dim)
         .child("1 2 3 continue · R relay · H handoff · Esc")));
   }

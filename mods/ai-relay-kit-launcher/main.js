@@ -5,7 +5,9 @@
 
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, theme, run, closeOverlay, props, pickFolder, readTextFile, appHome, checking } from "herdr";
+import { spaces, theme, run, exec, closeOverlay, props, pickFolder, readTextFile, appHome, checking } from "herdr";
+import { mergeTeams, parseTeamList, QUALITY_LEVELS, qualityArgs, defaultQualityLabel, advancedOpen } from "./teams.js";
+import { QUALITY_LEVEL_CHOICES, MAX_NOTE } from "./lib.js";
 import {
   AGENTS, AGENT_KEYS, ROLES, RELAY_ICON, relayIcon, relayPs1, agentIcon, icon, pill, roleColor, activeSpace, spaceDir, spaceHolds, findRoot,
   join, baseName, samePath, parseRelay, choiceFor, rememberChoice, isWin, parseJson, relayDefaultsPath, focusPanel, MOD, modelStatsPath,
@@ -13,14 +15,8 @@ import {
 } from "./lib.js";
 
 // Teams: roles in order, each with its default agent, effort and kind (plan / build / check / judge, D-040);
-// once = first pass only; judge = approves or asks for changes (default: the last role). "coding" is built in
-// (same as ai-relay.ps1's); relay-defaults.json "teams" adds or overrides teams.
-const CODING = [
-  { role: "planner", agent: "claude", effort: "high", once: true, kind: "plan" },
-  { role: "executor", agent: "antigravity", effort: "high", kind: "build" },
-  { role: "tester", agent: "codex", effort: "medium", kind: "check" },
-  { role: "reviewer", agent: "claude", effort: "high", judge: true, kind: "judge" },
-];
+// once = first pass only; judge = approves or asks for changes (default: the last role). They come from team packs
+// and relay-defaults.json "teams" (teams.js; T-005); "coding" is always there.
 const PREFILL = "continue with the Next list in .ai/STATE.md";
 function normTeam(list) {
   // Same rules as ai-relay.ps1 Get-Team: kind inferred (explicit, judge, once, coding names); kind plan defaults
@@ -55,6 +51,11 @@ const EFFORT_MODES = {
   default: { label: "Agent default", about: "Each agent uses its own setting; build roles (the executor) still run high." },
   custom: { label: "Custom", about: "Choose per role. Build roles (the executor) are always high or above." },
 };
+// Quality (teams.js): Default's label comes from relay-defaults.json.
+const QUALITY_CHOICES = [
+  { value: "default", tip: "Passes nothing: a task's Quality line, the team's default or relay-defaults.json decides." },
+  ...QUALITY_LEVEL_CHOICES,
+];
 
 export default class AiLauncher extends View {
   init(_props, cx) {
@@ -72,8 +73,11 @@ export default class AiLauncher extends View {
     this.goal.on("focus", (_e, cx) => { this.goalFocused = true; cx.notify(); });
     this.goal.on("blur", (_e, cx) => { this.goalFocused = false; cx.notify(); });
     this.goalFocused = true;
-    this.teams = { coding: normTeam(CODING) };
+    this.teams = mergeTeams(null, [], normTeam);
+    this.about = {};           // team -> its pack's one-line description
     this.team = "coding";
+    this.pickedTeam = false;   // you clicked a team: a late team list never changes it
+    this.waitingTeam = "";     // the team to preselect is a pack the relay hasn't named yet
     this.mode = "full";
     this.roles = this.teamAgents();
     this.rounds = 3;
@@ -88,9 +92,19 @@ export default class AiLauncher extends View {
     this.effort = this.recommended();
     this.modelMode = "default";
     this.models = {};
+    this.quality = "default";
+    this.qualityDefault = defaultQualityLabel(null);
+    this.advanced = false;
+    this.pickedQuality = false;    // clicked in this dialog: a late team list never changes them
+    this.pickedAdvanced = false;
     this.error = "";
-    this.space = activeSpace();
-    this.root = spaceDir(this.space);
+    // The setup wizard's sample run (T-011): { folder, goal, team, quality, rounds }. It fills the form in; nothing
+    // starts until you press Start.
+    const preset = props()?.preset;
+    this.preset = preset?.folder && preset?.goal ? preset : null;
+    this.space = this.preset ? null : activeSpace();
+    this.root = this.preset ? this.preset.folder : spaceDir(this.space);
+    if (this.preset) this.goal.set_value(this.preset.goal);
     this.setup = false;
     this.relay = null;
     this.engine = true;  // ai-relay.ps1 installed? (checked below)
@@ -104,8 +118,9 @@ export default class AiLauncher extends View {
     });
     if (!this.root) return;
     cx.spawn(async (cx) => {
-      const r = await findRoot(this.root, this.space?.machine);
-      await this.useFolder(r.root, cx);
+      // A preset folder is taken as it is: walking up could run the sample in the project around it.
+      const root = this.preset ? this.root : (await findRoot(this.root, this.space?.machine)).root;
+      await this.useFolder(root, cx);
     });
   }
 
@@ -128,24 +143,69 @@ export default class AiLauncher extends View {
     this.nightDone = String(ov.until ?? "").toLowerCase() === "done";
     this.nightUntil.set_value(this.nightDone ? "07:00" : String(ov.until ?? "07:00"));
     this.nightCycles = Number.isInteger(ov.maxCycles) ? ov.maxCycles : 3;
-    const last = choiceFor(root);
-    this.teams = { coding: normTeam(CODING) };
-    for (const [name, list] of Object.entries(def?.teams ?? {})) { const t = normTeam(list); if (t.length) this.teams[name] = t; }
-    // Old "roles" map in relay-defaults.json: still sets the coding team's agents.
-    if (def?.roles) for (const r of this.teams.coding) if (AGENTS[def.roles[r.role]]) r.agent = def.roles[r.role];
-    this.team = this.teams[last?.team] ? last.team : this.teams[def?.team] ? def.team : "coding";
-    const modes = this.modes();
-    this.mode = last?.mode && modes[last.mode] ? last.mode : !this.setup ? "full" : modes[def?.runType] ? def.runType : modes.build ? "build" : "full";
-    this.roles = { ...this.teamAgents(), ...((last?.team ?? "coding") === this.team ? last?.roles ?? {} : {}) };
-    this.rounds = Number.isInteger(last?.rounds) ? last.rounds : Number.isInteger(def?.maxRounds) ? def.maxRounds : 3;
-    this.ask = last?.ask ?? def?.askEachRound ?? true;
-    this.effortMode = EFFORT_MODES[last?.effortMode] ? last.effortMode : defEffortMode;
-    this.effort = { ...this.recommended(), ...(defEffortMode === "custom" ? pairs(def.effort) : {}), ...(last?.effort ?? {}) };
-    this.modelMode = MODEL_MODES[last?.modelMode] ? last.modelMode : defModelMode;
-    this.models = { ...(defModelMode === "custom" ? pairs(def.model) : {}), ...(last?.models ?? {}) };
+    // The wizard's sample run stands in for what you chose last time, in its own folder only.
+    const pre = this.preset && samePath(this.preset.folder, root) ? this.preset : null;
+    const last = pre ? { team: pre.team, mode: "full", rounds: pre.rounds, quality: pre.quality, ask: false, effortMode: "recommended", modelMode: "default" }
+      : choiceFor(root);
+    // The team to preselect, and every setting that depends on it.
+    const want = last?.team ?? def?.team ?? "coding";
+    const choose = () => {
+      this.team = this.teams[last?.team] ? last.team : this.teams[def?.team] ? def.team : "coding";
+      const modes = this.modes();
+      this.mode = last?.mode && modes[last.mode] ? last.mode : !this.setup ? "full" : modes[def?.runType] ? def.runType : modes.build ? "build" : "full";
+      this.roles = { ...this.teamAgents(), ...((last?.team ?? "coding") === this.team ? last?.roles ?? {} : {}) };
+      this.rounds = Number.isInteger(last?.rounds) ? last.rounds : Number.isInteger(def?.maxRounds) ? def.maxRounds : 3;
+      this.ask = last?.ask ?? def?.askEachRound ?? true;
+      this.effortMode = EFFORT_MODES[last?.effortMode] ? last.effortMode : defEffortMode;
+      this.effort = { ...this.recommended(), ...(defEffortMode === "custom" ? pairs(def.effort) : {}), ...(last?.effort ?? {}) };
+      this.modelMode = MODEL_MODES[last?.modelMode] ? last.modelMode : defModelMode;
+      this.models = { ...(defModelMode === "custom" ? pairs(def.model) : {}), ...(last?.models ?? {}) };
+      if (!this.pickedQuality) this.quality = QUALITY_LEVELS.includes(last?.quality) ? last.quality : "default";
+      if (!this.pickedAdvanced) this.advanced = advancedOpen(this.effortMode, this.modelMode, last?.advanced);
+    };
+    // First what relay-defaults.json says, so the dialog is usable at once; team packs are added when the relay answers.
+    this.setTeams(def, []);
+    this.qualityDefault = defaultQualityLabel(def);
+    this.pickedTeam = false;
+    this.pickedQuality = false;
+    this.pickedAdvanced = false;
+    this.waitingTeam = this.teams[want] ? "" : want;
+    this.error = "";
+    choose();
     const cur = this.goal.value().trim();
     if (!cur || cur === PREFILL) this.goal.set_value(this.setup ? PREFILL : "");
     cx.notify();
+    const packs = await this.packTeams(root);
+    if (this.root !== root) return;   // another folder was chosen meanwhile
+    const shape = () => JSON.stringify((this.teams[this.team] ?? []).map((r) => [r.role, r.agent, r.effort, r.kind, r.once, r.judge]));
+    const before = shape();
+    if (packs) this.setTeams(def, packs);
+    const changed = shape() !== before;   // a pack gave the shown team other roles
+    // The team to preselect may only exist now. A team you clicked stays.
+    if (!this.pickedTeam && this.teams[want] && (this.team !== want || changed)) choose();
+    else if (!this.teams[this.team]) this.setTeam("coding");
+    else if (changed) this.setTeam(this.team);
+    if (this.waitingTeam && !this.teams[want]) this.error = `The ${want} team isn't available here; check "relay team" in a terminal.`;
+    this.waitingTeam = "";
+    cx.notify();
+  }
+
+  setTeams(def, packs) {
+    this.teams = mergeTeams(def?.teams, packs, normTeam);
+    this.about = Object.fromEntries(packs.filter((p) => p?.description).map((p) => [p.name, p.description]));
+    // Old "roles" map in relay-defaults.json: still sets the coding team's agents.
+    if (def?.roles) for (const r of this.teams.coding) if (AGENTS[def.roles[r.role]]) r.agent = def.roles[r.role];
+  }
+
+  // The teams the relay finds for this folder, team packs included; null when it can't say (the dialog then keeps
+  // relay-defaults.json's teams and coding). Starting PowerShell takes a second or two.
+  async packTeams(root) {
+    const folder = isWin(root) ? root.replace(/\\/g, "/") : root;
+    try {
+      const r = await exec("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", relayPs1().replace(/\\/g, "/"),
+        "-TeamCmd", "list", "-Json", "-Folder", folder], { timeout: 30000, on: this.machine() });
+      return parseTeamList(r.stdout);
+    } catch { return null; }
   }
 
   // ---------- the current team ----------
@@ -194,6 +254,8 @@ export default class AiLauncher extends View {
     const goal = this.goal.value().replace(/[\r\n]+/g, " ").replace(/"/g, "'").replace(/\\/g, "/").trim();
     if (!this.engine) { this.error = "Set up AI relay first (the AI Relay panel)."; return; }
     if (!this.root) { this.error = "Choose a project folder first."; return; }
+    // Starting now would run another team than the one about to be shown.
+    if (this.waitingTeam) { this.error = `Still reading the ${this.waitingTeam} team; try again in a moment.`; return; }
     if (!goal) { this.error = "Write a goal for this run."; this.goal.focus(); return; }
     const m = this.modes()[this.mode] ?? this.modes().full;
     const pairs = (roles) => roles.map((r) => `${r}=${this.roles[r]}`).join(",");
@@ -204,7 +266,7 @@ export default class AiLauncher extends View {
     const argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", relayPs1().replace(/\\/g, "/"),
       "-Folder", folderArg, "-Goal", goal, "-Stages", pairs(m.stages), "-Loop", loop, "-MaxRounds", String(rounds)];
     if (rounds > 0 && this.ask) argv.push("-AskEachRound");
-    argv.push("-Effort", this.effortArg(m), "-Model", this.modelArg(m), "-Team", this.team);
+    argv.push("-Effort", this.effortArg(m), "-Model", this.modelArg(m), "-Team", this.team, ...qualityArgs(this.quality));
     if (m.queue) argv.push("-Queue");
     // Overnight: unattended (no questions, all agent permissions skipped, own git branch); the relay still shows a
     // pre-flight check in its tab first and waits for "y" there.
@@ -214,7 +276,8 @@ export default class AiLauncher extends View {
       argv.push("-Overnight", "-Until", until, "-MaxCycles", String(this.nightCycles));
     }
     rememberChoice(this.root, { team: this.team, mode: this.mode, roles: this.roles, rounds: this.rounds, ask: this.ask,
-      effortMode: this.effortMode, effort: this.effort, modelMode: this.modelMode, models: this.models });
+      effortMode: this.effortMode, effort: this.effort, modelMode: this.modelMode, models: this.models,
+      quality: this.quality, advanced: this.advanced });
     const space = this.targetSpace();
     closeOverlay(props().overlay);
     if (space) run("tab.new", { space, name: "AI Relay", folder: this.root, argv });
@@ -357,7 +420,8 @@ export default class AiLauncher extends View {
     const rounds = m.loop ? this.rounds : 0;
     const chain = [...m.stages.map((r) => `${r} ${AGENTS[this.roles[r]].name}`)].join(" → ");
     const summary = (rounds ? `${chain}, then up to ${rounds} fix round${rounds > 1 ? "s" : ""}${this.ask ? ", asking each time" : ""}` : chain)
-      + `. Models: ${this.modelText(m)}. Effort: ${this.effortText(m)}.`;
+      + `. Models: ${this.modelText(m)}. Effort: ${this.effortText(m)}.`
+      + (this.quality === "default" ? "" : ` Quality: ${cap(this.quality)}.`);
     // Header and buttons stay put; the form between them scrolls when Custom rows make it tall.
     return v_flex().id("ai-launcher").size_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground).text_size(12.8)
       .child(h_flex().flex_none().gap(9).items_center()
@@ -392,10 +456,12 @@ export default class AiLauncher extends View {
       .when(Object.keys(this.teams).length > 1, (el) => el
         .child(this.label(t, "Team"))
         .child(h_flex().gap(12).items_center()
-          .child(this.segment(t, "team", Object.keys(this.teams).map((k) => ({ value: k, label: cap(k), tip: this.teams[k].map((r) => r.role).join(" → ") })),
-            this.team, (v) => { if (v !== this.team) this.setTeam(v); }))
+          .child(this.segment(t, "team", Object.keys(this.teams).map((k) => ({ value: k, label: cap(k), tip: `${this.about[k] ? `${this.about[k]} ` : ""}(${this.teams[k].map((r) => r.role).join(" → ")})` })),
+            this.team, (v) => { this.pickedTeam = true; this.waitingTeam = ""; if (v !== this.team) this.setTeam(v); }))
           .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).whitespace_normal()
             .child(`${this.judge()} approves or asks for changes`))))
+
+      .when(Boolean(this.waitingTeam), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.dim).child(`Reading the ${this.waitingTeam} team…`)))
 
       .child(this.label(t, "Run type"))
       .child(h_flex().gap(12).items_center()
@@ -417,19 +483,31 @@ export default class AiLauncher extends View {
               .when(this.ask, (el) => el.child(icon("check", 11))))
             .child(div().text_size(12.5).text_color(t.foreground).child("Ask me before each fix round")))))
 
-      .child(this.label(t, "Effort (how hard each agent thinks)"))
-      .child(h_flex().gap(12).items_center()
-        .child(this.segment(t, "effort-mode", Object.entries(EFFORT_MODES).map(([value, x]) => ({ value, label: x.label, tip: x.about })), this.effortMode, (v) => { this.effortMode = v; }))
-        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).whitespace_normal().child(EFFORT_MODES[this.effortMode].about)))
-      .when(this.effortMode === "custom", (el) => el
-        .child(v_flex().pt(6).gap(2).children(m.stages.map((r) => this.effortRow(t, r)))))
+      .child(this.label(t, "Quality"))
+      .child(h_flex().items_center()
+        .child(this.segment(t, "quality", QUALITY_CHOICES.map((c) => ({ ...c, label: c.label ?? this.qualityDefault })),
+          this.quality, (v) => { this.quality = v; this.pickedQuality = true; })))
+      .when(this.quality === "max", (el) => el
+        .child(div().pt(6).text_size(11.5).text_color(t.ansi3).whitespace_normal().child(MAX_NOTE)))
 
-      .child(this.label(t, "Model"))
-      .child(h_flex().gap(12).items_center()
-        .child(this.segment(t, "model-mode", Object.entries(MODEL_MODES).map(([value, x]) => ({ value, label: x.label, tip: x.about })), this.modelMode, (v) => { this.modelMode = v; }))
-        .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).whitespace_normal().child(MODEL_MODES[this.modelMode].about)))
-      .when(this.modelMode === "custom", (el) => el
-        .child(v_flex().pt(6).gap(2).children(m.stages.map((r) => this.modelRow(t, r)))))
+      .child(h_flex().id("advanced").pt(14).gap(8).items_center().cursor_pointer()
+        .on_click((_e, cx) => { this.advanced = !this.advanced; this.pickedAdvanced = true; cx.notify(); })
+        .child(div().flex_none().text_color(t.dim).child(icon(this.advanced ? "chevron-down" : "chevron-right", 12)))
+        .child(div().text_size(12.5).text_color(t.foreground).child("Advanced: effort and model per role")))
+      .when(this.advanced, (adv) => adv
+        .child(this.label(t, "Effort (how hard each agent thinks)"))
+        .child(h_flex().gap(12).items_center()
+          .child(this.segment(t, "effort-mode", Object.entries(EFFORT_MODES).map(([value, x]) => ({ value, label: x.label, tip: x.about })), this.effortMode, (v) => { this.effortMode = v; }))
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).whitespace_normal().child(EFFORT_MODES[this.effortMode].about)))
+        .when(this.effortMode === "custom", (el) => el
+          .child(v_flex().pt(6).gap(2).children(m.stages.map((r) => this.effortRow(t, r)))))
+
+        .child(this.label(t, "Model"))
+        .child(h_flex().gap(12).items_center()
+          .child(this.segment(t, "model-mode", Object.entries(MODEL_MODES).map(([value, x]) => ({ value, label: x.label, tip: x.about })), this.modelMode, (v) => { this.modelMode = v; }))
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).whitespace_normal().child(MODEL_MODES[this.modelMode].about)))
+        .when(this.modelMode === "custom", (el) => el
+          .child(v_flex().pt(6).gap(2).children(m.stages.map((r) => this.modelRow(t, r))))))
 
       .child(this.label(t, "Overnight"))
       .child(h_flex().id("overnight").gap(8).items_center().cursor_pointer()
@@ -458,6 +536,6 @@ export default class AiLauncher extends View {
       .when(Boolean(this.error), (el) => el.child(div().pt(6).text_size(12).text_color(t.blocked).child(this.error)))
       .child(h_flex().flex_none().pt(14).gap(8).justify_end()
         .child(this.button(t, "cancel", ["Cancel"], false, () => closeOverlay(props().overlay)))
-        .child(this.button(t, "start", [icon("play", 13), "Start relay"], true, (_e, cx) => { this.start(); cx.notify(); }, !running && Boolean(this.root) && this.engine)));
+        .child(this.button(t, "start", [icon("play", 13), "Start relay"], true, (_e, cx) => { this.start(); cx.notify(); }, !running && Boolean(this.root) && this.engine && !this.waitingTeam)));
   }
 }

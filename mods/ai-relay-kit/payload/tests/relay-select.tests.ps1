@@ -16,11 +16,12 @@ function Throws([string]$name, [scriptblock]$sb) {
 # ---------- load ----------
 . (Join-Path $root 'relay-select.ps1')
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'ai-relay.ps1'), [ref]$null, [ref]$null)
-$want = @('Quote-Arg', 'Invoke-Native', 'Model-Args', 'Sel-Of', 'Get-ProjectProfile', 'Sel-Budget', 'Find-RunTask', 'Get-SelLayers',
+$want = @('Quote-Arg', 'Invoke-Native', 'Model-Args', 'Sel-Of', 'Get-ProjectProfile', 'Sel-Budget', 'Find-RunTask', 'Get-SelLayers', 'Get-RunQuality', 'Get-QualityTable', 'Quality-Refusal', 'Set-StageQuality',
           'Candidate-Fits', 'Get-Demoted', 'Select-StageModel', 'OR-BudgetReason', 'Read-QueueTask', 'Read-SwitchFile', 'Pick-Replacement',
           'Get-Tuning', 'Pool-Headroom', 'Planner-Guide', 'Profile-List', 'Model-ValueText', 'Read-Json', 'Test-SkipPermissions',
           'Agent-Denied', 'Role-Kind', 'Role-Has', 'Role-MayFree', 'Team-SelectionLabels', 'Team-Labels', 'Default-Of',
-          'Model-OnPlan', 'Plan-Of', 'Plan-Name', 'Get-Subscriptions', 'Agy-Group', 'Agy-GroupName')
+          'Model-OnPlan', 'Plan-Of', 'Plan-Name', 'Get-Subscriptions', 'Agy-Group', 'Agy-GroupName',
+          'Team-Kinds')   # T-007: Read-QueueTask records the task's role kinds
 foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
   if ($f.Name -in $want) { . ([scriptblock]::Create($f.Extent.Text)) }
 }
@@ -288,6 +289,88 @@ try {
   Task 'T-001' 'Copy - status: planned' 'Labels: kind=content, size=S, risk=medium'
   Check 'labels (task level) beat run -Model' (Pick 'executor') 'claude:sonnet@high'
   $script:runModelBound = $false; $script:modelByRole = [ordered]@{}
+
+  Write-Host "`nKind aliases (T-052 D1): test, testing and fullstack are known kinds" -ForegroundColor Cyan
+  $R = { param($k) $x = Resolve-TaskKind $k $script:sel; "$($x.kind)|$($x.written)|$($x.known)|$($x.alias)" }
+  Check 'test = tests' (& $R 'test') 'tests|test|True|True'
+  Check 'testing = tests' (& $R 'testing') 'tests|testing|True|True'
+  Check 'fullstack = backend' (& $R 'fullstack') 'backend|fullstack|True|True'
+  Check 'case and spaces do not matter' (& $R '  FullStack ') 'backend|fullstack|True|True'
+  Check 'a listed kind is itself, no alias' (& $R 'ui') 'ui|ui|True|False'
+  Check 'an unknown kind stays unknown' (& $R 'banana') '|banana|False|False'
+  Check 'no kind' (& $R '') '||False|False'
+  Check '_help is never a kind (selection.kinds has a _help member)' (& $R '_help') '|_help|False|False'
+  $aliasSaved = $script:kindAliases; $script:kindAliases = @{ weird = '_help'; test = 'tests' }
+  Check '... not even as the target of an alias' (& $R 'weird') '|weird|False|False'
+  $script:kindAliases = $aliasSaved
+  $selNoTests = ($script:sel | ConvertTo-Json -Depth 20 | ConvertFrom-Json); $selNoTests.kinds.PSObject.Properties.Remove('tests')
+  Check 'an alias counts only when its target is listed' ((Resolve-TaskKind 'test' $selNoTests).known) 'False'
+  $selOwn = ($script:sel | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+  $selOwn.kinds | Add-Member -NotePropertyName 'test' -NotePropertyValue ([pscustomobject]@{ use = 'own'; executor = 'claude:haiku@low'; tester = 'claude:haiku@low'; reviewer = 'claude:haiku@low' })
+  $ro = Resolve-TaskKind 'test' $selOwn
+  Check 'an explicit selection.kinds.test wins over the alias' "$($ro.kind)|$($ro.alias)|$((Kind-Profile @{ kind = 'test'; size = 'M'; risk = 'medium' } $selOwn $null).executor)" 'test|False|claude:haiku@low'
+  Check '... and tests is still tests' (Kind-Profile @{ kind = 'tests'; size = 'M'; risk = 'medium' } $selOwn $null).executor (Kind-Profile @{ kind = 'tests'; size = 'M'; risk = 'medium' } $script:sel $null).executor
+  $lab = { param($k) @{ kind = $k; size = 'M'; risk = 'medium' } }
+  $flat = { param($p) (($p.PSObject.Properties | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ';') }
+  foreach ($pair in @(@('test', 'tests'), @('testing', 'tests'), @('fullstack', 'backend'))) {
+    $a = Kind-Profile (& $lab $pair[0]) $script:sel $null; $b = Kind-Profile (& $lab $pair[1]) $script:sel $null
+    Check "kind=$($pair[0]) gets the $($pair[1]) chains (every role)" "$([bool]$a)|$((& $flat $a) -ceq (& $flat $b))" 'True|True'
+  }
+  Check 'an unknown kind has no profile' ($null -eq (Kind-Profile (& $lab 'banana') $script:sel $null)) 'True'
+  Check '_help has no profile' ($null -eq (Kind-Profile (& $lab '_help') $script:sel $null)) 'True'
+  $tunTests = [pscustomobject]@{ kinds = [pscustomobject]@{ tests = [pscustomobject]@{ executor = 'claude:sonnet@low' } } }
+  Check 'the tuner''s overlay for tests applies to a test task (it learns with tests)' (Kind-Profile (& $lab 'test') $script:sel $tunTests).executor 'claude:sonnet@low'
+  $sizeS = Kind-Profile @{ kind = 'testing'; size = 'S'; risk = 'low' } $script:sel $null
+  Check 'risk and size rules still apply to an alias' ([bool]$sizeS.executor) 'True'
+
+  Write-Host "`nKind aliases in the stage selection: explain text, taskKind, one warning per task" -ForegroundColor Cyan
+  Remove-Item (Join-Path $Folder '.ai\relay-profile.json') -ErrorAction SilentlyContinue
+  $script:round = 0; Reset-JobSel
+  Task 'T-001' 'Specs - status: planned' 'Labels: kind=tests, size=M, risk=medium'
+  $viaTests = Pick 'executor'
+  Task 'T-001' 'Specs - status: planned' 'Labels: kind=test, size=M, risk=medium'
+  $sx = Select-StageModel ([pscustomobject]@{ Role = 'executor'; Agent = 'claude' })
+  Check 'a kind=test task picks exactly like a kind=tests task' (Format-Cand $sx) $viaTests
+  Check 'explain says kind=tests (written test)' ((@($sx.profiles) -join ' ')) 'kind:kind=tests (written test)'
+  Check 'the stage''s taskKind (stats, tuner) is the resolved key' "$($sx.labels.kind)|$($sx.labels.size)|$($sx.labels.risk)" 'tests|M|medium'
+  Task 'T-001' 'Api - status: planned' 'Labels: kind=fullstack, size=M, risk=medium'
+  $sx = Select-StageModel ([pscustomobject]@{ Role = 'executor'; Agent = 'claude' })
+  Check 'fullstack: backend, shown as written' "$((@($sx.profiles) -join ' '))|$($sx.labels.kind)" 'kind:kind=backend (written fullstack)|backend'
+  Task 'T-001' 'Specs - status: planned' 'Labels: kind=tests, size=M, risk=medium'
+  $sx = Select-StageModel ([pscustomobject]@{ Role = 'executor'; Agent = 'claude' })
+  Check 'a listed kind is shown plain' "$((@($sx.profiles) -join ' '))|$($sx.labels.kind)" 'kind:kind=tests|tests'
+  $script:kindWarned = @{}
+  Task 'T-001' 'Odd - status: planned' 'Labels: kind=banana, size=M, risk=medium'
+  $out = (& { foreach ($r in @('executor', 'tester', 'reviewer', 'executor', 'tester', 'reviewer')) { [void](Pick $r) } } *>&1 | Out-String)
+  $lines = @($out -split "`r?`n" | Where-Object { $_ -match "unknown kind 'banana'" })
+  Check 'an unknown kind is said once for a task, however many stages pick' $lines.Count 1
+  Check '... naming the task and the kind' ($lines[0].Trim()) "T-001: unknown kind 'banana' (selection.kinds); using the other levels."
+  Task 'T-002' 'Odd two - status: planned' 'Labels: kind=banana, size=M, risk=medium'
+  $script:currentTask = 'T-002'
+  $out = (& { foreach ($r in @('executor', 'tester', 'executor')) { [void](Pick $r) } } *>&1 | Out-String)
+  Check 'another task with that kind says it once more' (@($out -split "`r?`n" | Where-Object { $_ -match "T-002: unknown kind 'banana'" }).Count) 1
+  $script:currentTask = 'T-001'; $script:kindWarned = $null; $script:round = 0; Reset-JobSel   # (as the suite had it: the picks above must not leave a job's choices behind)
+  Remove-Item (Join-Path $Folder '.ai\tasks\T-002.md') -ErrorAction SilentlyContinue
+
+  Write-Host "`nA deny rule that allows tests also allows kind=test" -ForegroundColor Cyan
+  $profPath = Join-Path $Folder '.ai\relay-profile.json'
+  [IO.File]::WriteAllText($profPath, '{ "projectType": "app", "deny": { "codex": { "except": ["tests"] } } }')
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'test'; size = 'M'; risk = 'medium' } }
+  Check 'except tests lets a kind=test task use codex' (Agent-Denied 'codex') ''
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'testing'; size = 'M'; risk = 'medium' } }
+  Check '... and kind=testing' (Agent-Denied 'codex') ''
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'tests'; size = 'M'; risk = 'medium' } }
+  Check '... and kind=tests as before' (Agent-Denied 'codex') ''
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'logic'; size = 'M'; risk = 'medium' } }
+  Check 'another kind is still denied' ([bool](Agent-Denied 'codex')) 'True'
+  [IO.File]::WriteAllText($profPath, '{ "projectType": "app", "deny": { "codex": { "except": ["test"] } } }')
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'tests'; size = 'M'; risk = 'medium' } }
+  Check 'a rule written with the alias (except test) lets kind=tests through' (Agent-Denied 'codex') ''
+  [IO.File]::WriteAllText($profPath, '{ "projectType": "app", "deny": { "codex": "except tests" } }')
+  $script:stageTask = @{ id = 'T-001'; head = 'Specs'; labels = @{ kind = 'test'; size = 'M'; risk = 'medium' } }
+  Check 'the text form ("except tests") too' (Agent-Denied 'codex') ''
+  Remove-Item $profPath -ErrorAction SilentlyContinue
+  $script:stageTask = $null
 
   Write-Host "`nEqually good candidates start where quota is left" -ForegroundColor Cyan
   Task 'T-001' 'Calc - status: planned' 'Labels: kind=logic, size=M, risk=medium'

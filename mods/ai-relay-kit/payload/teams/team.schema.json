@@ -1,0 +1,221 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AI relay team pack (team.json)",
+  "description": "The roles, models and hand-over points of one relay team. The folder that holds team.json is the pack; its name is the team's name. Editors use this schema for hints; 'relay team validate <name>' is the real check (it also checks CHARTER.md, GUIDE.md, the skills and the judge and build rules).",
+  "type": "object",
+  "required": ["name", "version", "description", "roles"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "description": "The same as the pack's folder name."
+    },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "description": { "type": "string", "minLength": 1, "maxLength": 160, "description": "One line." },
+    "useWhen": { "$ref": "#/definitions/texts", "description": "Requests this team is for; used to route work to it." },
+    "roles": {
+      "type": "array",
+      "minItems": 1,
+      "description": "In the order they run. At least one build role; at most one judge (none: the last role judges).",
+      "items": { "$ref": "#/definitions/role" }
+    },
+    "models": {
+      "type": "object",
+      "description": "role -> chain, as in relay-defaults.json selection.profiles: 'agent[:model][@effort]', 'a|b' tried in order. Keys: a role, its coding-kind name (planner, executor, tester, reviewer), '*', or '<role>.recheck'. Used when neither the run, the task nor the project names the role. Also registered as the profile team:<name>.",
+      "additionalProperties": {
+        "anyOf": [
+          { "type": "string" },
+          { "type": "array", "items": { "type": "string" } }
+        ]
+      }
+    },
+    "quality": { "$ref": "#/definitions/quality", "description": "This team's own Quality levels (T-017): laid over the built-in table and relay-defaults.json \"quality\", cell by cell." },
+    "skills": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]*$" },
+      "description": "Folders in skills/ (each with SKILL.md) that 'relay team install' copies to ~/.agents/skills and ~/.claude/skills."
+    },
+    "studio": {
+      "type": "object",
+      "description": "The working folder this team needs. 'relay team install <name> -Studio <folder>' makes the folders and copies the files and tools there; a file there that differs is kept unless the person says to overwrite it.",
+      "properties": {
+        "folders": { "type": "array", "items": { "$ref": "#/definitions/relPath" }, "description": "Made when missing." },
+        "files": {
+          "type": "object",
+          "description": "destination in the studio -> source file in the pack (templates).",
+          "propertyNames": { "$ref": "#/definitions/relPath" },
+          "additionalProperties": { "$ref": "#/definitions/relPath" }
+        },
+        "tools": { "type": "array", "items": { "$ref": "#/definitions/relPath" }, "description": "Files in the pack, copied to the same path in the studio." }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "inputs": { "$ref": "#/definitions/texts" },
+    "outputs": { "$ref": "#/definitions/texts" },
+    "humanGates": { "$ref": "#/definitions/texts", "description": "Points where a person must act." },
+    "protocol": { "type": "string", "pattern": "^rtp/\\d+(\\.\\d+)?$", "description": "The team contract the pack follows (docs/team-protocol.md). Left out means rtp/1; a newer major is refused." },
+    "license": { "type": "string", "pattern": "^[A-Za-z0-9.+-]+( (AND|OR|WITH) [A-Za-z0-9.+-]+)*$", "description": "SPDX name, such as MIT. LicenseRef-Private: not open." },
+    "repository": { "type": "string", "pattern": "^https://", "description": "Where the pack's source is." },
+    "homepage": { "type": "string", "pattern": "^https://", "description": "A page about the team." },
+    "authors": { "$ref": "#/definitions/texts", "description": "Who wrote it." },
+    "keywords": { "type": "array", "maxItems": 20, "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" }, "description": "Search words." },
+    "engines": {
+      "type": "object",
+      "description": "What the pack runs on. relay: a version range such as >=0.6.0, ^1.2.0, 1.x or a list of alternatives split by ||. A relay outside it refuses the pack.",
+      "properties": { "relay": { "type": "string", "minLength": 1 } },
+      "patternProperties": { "^_": {} }
+    },
+    "provides": { "$ref": "#/definitions/capabilities", "description": "What the team can do for others (capability names)." },
+    "accepts": {
+      "type": "array",
+      "description": "The handoffs the team takes.",
+      "items": {
+        "type": "object",
+        "required": ["kind"],
+        "properties": {
+          "kind": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "description": "A capability name." },
+          "inputs": { "$ref": "#/definitions/texts", "description": "What a handoff of this kind must bring." }
+        },
+        "patternProperties": { "^_": {} },
+        "additionalProperties": false
+      }
+    },
+    "needs": { "$ref": "#/definitions/capabilities", "description": "What the team may ask other teams for (capability names)." },
+    "requires": {
+      "type": "object",
+      "description": "What the team needs on a computer. 'relay team check <name>' says what is missing and how to get it; a run stops before it starts a team that misses a required item. Nothing here is run as written.",
+      "properties": {
+        "tools": { "type": "array", "items": { "$ref": "#/definitions/requiredTool" } },
+        "env": { "type": "array", "items": { "$ref": "#/definitions/requiredEnv" } },
+        "agents": { "type": "array", "items": { "enum": ["claude", "codex", "antigravity", "opencode"] }, "description": "Agents that must be installed. Leave out unless the team can't run without them: the relay's fallback covers a missing one." },
+        "os": { "type": "array", "items": { "enum": ["windows", "linux", "mac"] }, "description": "Systems the team runs on." }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    }
+  },
+  "patternProperties": {
+    "^_": {}
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "texts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "capabilities": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" } },
+    "requiredTool": {
+      "type": "object",
+      "required": ["name"],
+      "description": "One program or package. Give exactly one of exe, npm or pip.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "exe": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$", "description": "An executable name found on PATH: no path, no extension but .exe." },
+        "npm": { "type": "string", "pattern": "^(@[A-Za-z0-9][A-Za-z0-9._+-]*/)?[A-Za-z0-9][A-Za-z0-9._+-]*$", "description": "A global npm package." },
+        "pip": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$", "description": "A Python package of the 'python' on PATH." },
+        "versionArg": { "enum": ["--version", "-version", "version", "-v", "-V", "--help"], "description": "With exe: how it says its version (default --version)." },
+        "min": { "type": "string", "pattern": "^\\d+\\.\\d+(\\.\\d+)?$" },
+        "install": {
+          "type": "object",
+          "description": "\"<manager>:<id>\" per system (manager: winget, scoop, choco, npm, pipx, pip, apt, brew). The relay composes the command; it installs nothing itself.",
+          "properties": {
+            "windows": { "$ref": "#/definitions/installSpec" },
+            "linux": { "$ref": "#/definitions/installSpec" },
+            "mac": { "$ref": "#/definitions/installSpec" },
+            "any": { "$ref": "#/definitions/installSpec" }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        },
+        "manual": { "type": "string", "minLength": 1, "maxLength": 300, "description": "One line shown when there is no install entry for this system." },
+        "optional": { "type": "boolean", "description": "Missing is only a note." }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "installSpec": { "type": "string", "pattern": "^(winget|scoop|choco|npm|pipx|pip|apt|brew):[A-Za-z0-9@][A-Za-z0-9._@/+-]*$" },
+    "requiredEnv": {
+      "type": "object",
+      "required": ["name"],
+      "description": "An environment variable the team reads. Only its name is ever shown, never its value.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+        "where": { "enum": ["env", ".env", "any"], "description": "The process environment, the project's .env, or either (default)." },
+        "optional": { "type": "boolean" },
+        "why": { "type": "string", "maxLength": 300 }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "relPath": { "type": "string", "minLength": 1, "description": "A relative path with / or \\: no drive, no '..', nothing under .git." },
+    "quality": {
+      "type": "object",
+      "properties": {
+        "default": { "enum": ["standard", "high", "max"], "description": "The level when neither the task nor -Quality names one." },
+        "levels": {
+          "type": "object",
+          "properties": {
+            "standard": { "$ref": "#/definitions/qualityLevel" },
+            "high": { "$ref": "#/definitions/qualityLevel" },
+            "max": { "$ref": "#/definitions/qualityLevel" }
+          },
+          "patternProperties": { "^_": {} },
+          "additionalProperties": false
+        }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "qualityLevel": {
+      "type": "object",
+      "properties": {
+        "plan": { "$ref": "#/definitions/qualityCell" },
+        "build": { "$ref": "#/definitions/qualityCell" },
+        "check": { "$ref": "#/definitions/qualityCell" },
+        "judge": { "$ref": "#/definitions/qualityCell" },
+        "refiner": { "enum": ["never", "auto", "always"] },
+        "stepDown": { "type": "boolean" },
+        "budgetShare": { "type": "number", "exclusiveMinimum": 0 }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "qualityCell": {
+      "type": "object",
+      "properties": {
+        "chain": { "type": "string", "minLength": 1, "description": "inherit, up, down, or a chain such as claude:opus|claude:sonnet." },
+        "effortShift": { "enum": [-1, 0, 1] },
+        "secondOpinion": { "type": "boolean", "description": "Judge only." },
+        "secondOpinionSpec": { "type": "string", "minLength": 1, "description": "Judge only: who gives the second opinion, such as claude:sonnet@high. Unset: the next different model of the judge's chain." }
+      },
+      "patternProperties": { "^_": {} },
+      "additionalProperties": false
+    },
+    "role": {
+      "type": "object",
+      "required": ["role", "job"],
+      "properties": {
+        "role": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "kind": {
+          "enum": ["plan", "build", "check", "judge"],
+          "description": "Decides the relay's behaviour for the role. Optional only when once, judge or a coding name says it."
+        },
+        "agent": { "enum": ["claude", "codex", "antigravity", "opencode"] },
+        "effort": { "enum": ["low", "medium", "high", "xhigh", "max", "default"] },
+        "once": { "type": "boolean", "description": "First pass only." },
+        "judge": { "type": "boolean", "description": "Approves or asks for changes." },
+        "caps": {
+          "type": "object",
+          "description": "Override single capabilities of the role's kind (docs/teams.md).",
+          "propertyNames": {
+            "enum": ["basicModels", "commitNudge", "effortFloor", "escalateOnMiss", "explore", "freeModels", "lowerEffort", "passFail", "planGuide", "queuePlanner", "refinerBefore", "skipWhenDone", "stepDown", "trials"]
+          }
+        },
+        "job": { "type": "string", "minLength": 1, "description": "What this role does, told to the agent in its first message." }
+      },
+      "patternProperties": {
+        "^_": {}
+      },
+      "additionalProperties": false
+    }
+  }
+}

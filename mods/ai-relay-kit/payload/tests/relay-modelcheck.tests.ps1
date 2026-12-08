@@ -67,7 +67,7 @@ $relaunch = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.If
   $n.Clauses.Count -eq 1 -and $n.Clauses[0].Item1.Extent.Text -eq '$agent' -and $n.Extent.Text -match "'tab\.new'" }, $true))
 Check 'the engine has one relaunch block' $relaunch.Count 1
 $rt = $relaunch[0].Extent.Text
-$at = $rt.IndexOf('Read-RunOptions'); $tab = $rt.IndexOf("'tab.new'"); $args0 = $rt.IndexOf('$relArgs = @(')
+$at = $rt.IndexOf('Read-RunOptions'); $tab = $rt.IndexOf("'tab.new'"); $args0 = $rt.IndexOf('$relArgs = Get-RelaunchArgv')
 Check 'the relaunch checks the options before it opens the tab' ($at -ge 0 -and $at -lt $args0 -and $at -lt $tab) 'True'
 $main = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '^\$ro = Read-RunOptions$' })
 Check 'the main run uses the same check' $main.Count 1

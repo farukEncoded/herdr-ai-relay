@@ -66,10 +66,11 @@ function Role-KindKey($row) {
   if ($lk) { return $lk }
   return [string]$row.role
 }
+$waiting = Get-BlockedStages $rows   # T-027: stages of attempts that waited for the user get no pass or fail
 $groups = $rows | Group-Object { "$(Role-KindKey $_)|$($_.agent)|$(Model-Label $_)" }
 $table = foreach ($g in $groups) {
   $p = $g.Name -split '\|', 3
-  $judged = @($g.Group | Where-Object { -not $_.judge -and $verdictOf.ContainsKey("$($_.relay)|$($_.task)|$($_.round)") })
+  $judged = @($g.Group | Where-Object { -not $_.judge -and $verdictOf.ContainsKey("$($_.relay)|$($_.task)|$($_.round)") -and -not $waiting["$($_.relay)|$($_.task)|$($_.n)"] })
   $passed = @($judged | Where-Object { $verdictOf["$($_.relay)|$($_.task)|$($_.round)"] -eq 'APPROVED' })
   $own = @($g.Group | Where-Object { $_.judge -and $_.verdict })
   $costs = @($g.Group | Where-Object { $null -ne $_.cost } | ForEach-Object { [double]$_.cost })
@@ -210,7 +211,7 @@ $tuning = $null; try { $tuning = Get-Content (Join-Path $usage 'selection-tuning
 $tLedger = @(Read-Lines (Join-Path $usage 'selection-ledger.jsonl') | Where-Object { $_.at -and [datetime]$_.at -ge $since })
 $byDay = @($rows | Group-Object { ([datetime]$_.at).ToString('yyyy-MM-dd') } | Sort-Object Name | ForEach-Object {
   $d = $_.Name
-  $o = @($outcomes | Where-Object { ([datetime]$_.at).ToString('yyyy-MM-dd') -eq $d })
+  $o = @($outcomes | Where-Object { ([datetime]$_.at).ToString('yyyy-MM-dd') -eq $d -and -not $_.blocked })   # T-027: blocked is not a failure
   [pscustomobject]@{ day = $d; stages = $_.Count
     cost = [math]::Round((@($_.Group | Where-Object { $null -ne $_.cost } | ForEach-Object { [double]$_.cost }) | Measure-Object -Sum).Sum, 2)
     tasks = $o.Count; first = $(if ($o.Count) { [math]::Round(100 * @($o | Where-Object { $_.approvedFirst }).Count / $o.Count) } else { $null })

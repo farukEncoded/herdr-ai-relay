@@ -1,0 +1,74 @@
+{
+  "$schema": "../team.schema.json",
+  "name": "coding",
+  "version": "1.1.0",
+  "protocol": "rtp/1",
+  "license": "MIT",
+  "repository": "https://github.com/farukEncoded/herdr-ai-relay",
+  "engines": { "relay": ">=0.6.0" },
+  "provides": ["code-change", "bug-fix", "review"],
+  "description": "Software work: the planner writes the task, the executor builds it, the tester checks it, the reviewer approves.",
+  "useWhen": [
+    "an app, website, API, script, data model or other code in a git project",
+    "a bug fix, a refactor, tests or a migration",
+    "the result can be checked against written acceptance criteria by running it"
+  ],
+  "roles": [
+    {
+      "role": "planner",
+      "kind": "plan",
+      "agent": "claude",
+      "effort": "high",
+      "once": true,
+      "judge": false,
+      "job": "Write or update the task file .ai/tasks/T-xxx.md (goal, approach, files, acceptance criteria). No production code."
+    },
+    {
+      "role": "executor",
+      "kind": "build",
+      "agent": "antigravity",
+      "effort": "high",
+      "once": false,
+      "judge": false,
+      "job": "Implement the task file. Do not change its acceptance criteria; note any deviation in its Notes."
+    },
+    {
+      "role": "tester",
+      "kind": "check",
+      "agent": "codex",
+      "effort": "medium",
+      "once": false,
+      "judge": false,
+      "job": "Test against the acceptance criteria in the task file, write tests, fill in its Test report. Report bugs instead of fixing production code."
+    },
+    {
+      "role": "reviewer",
+      "kind": "judge",
+      "agent": "claude",
+      "effort": "high",
+      "once": false,
+      "judge": true,
+      "job": "Review the changes against the task file and .ai/DECISIONS.md and write your findings in its Review."
+    }
+  ],
+  "requires": {
+    "tools": [
+      { "name": "git", "exe": "git", "min": "2.30", "install": { "windows": "winget:Git.Git" } }
+    ]
+  },
+  "inputs": [
+    "a goal in plain words, or task files in .ai/tasks/",
+    "a project folder (a git repository) the agents may change"
+  ],
+  "outputs": [
+    "committed code and tests",
+    "the task file with its Test report and Review",
+    "an updated .ai/ memory (STATE, HANDOFF, LOG, DECISIONS)"
+  ],
+  "humanGates": [
+    "approve the task queue (queue runs that are not overnight)",
+    "answer the overnight pre-flight question",
+    "merge the overnight branch",
+    "publish, deploy or release: the team never does it on its own"
+  ]
+}

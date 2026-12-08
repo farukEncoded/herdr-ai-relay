@@ -37,6 +37,12 @@
   },
   "codexApproveForMe": true,
   "codexWindowsSandbox": "mxc",
+  "quality": {
+    "_help": "Quality levels (D-043; docs/model-selection.md, 'Quality levels'): standard | high | max. default = the level when neither the task (Quality: line) nor -Quality names one. high = today's picks. levels: your own cells over the built-in table (leave empty to keep it). escalate: true (also when left out) = a failed round raises the next fix round's build and judge one level (on Claude that can reach Fable: extra credits); false = no raise. Only this file's value is read. A team can carry its own quality map (docs/teams.md).",
+    "default": "high",
+    "escalate": true,
+    "levels": {}
+  },
   "overnight": {
     "_help": "Used with -Overnight (or the Overnight box in the dialog). skipPermissions: start every agent with its permission checks off (claude --dangerously-skip-permissions, codex --dangerously-bypass-approvals-and-sandbox, agy --dangerously-skip-permissions). until: no new task starts after this time ('08:00'), or 'done' = no time limit. maxCycles: plan-and-run cycles in queue mode, 0 = no limit. Whichever limit comes first ends the night; it also ends when nothing worthwhile is left. stallMinutes: no progress for this long = nudge, then skip. maxStageMinutes: a stage is interrupted after this long.",
     "skipPermissions": true,

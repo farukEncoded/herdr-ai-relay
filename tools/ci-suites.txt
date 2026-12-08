@@ -1,0 +1,38 @@
+# ci-suites.txt - the engine suites CI runs (tools\ci-suites.ps1). One line per file in
+# mods\ai-relay-kit\payload\tests\*.tests.ps1:
+#   run  <suite> [NAME=value ...]   run it (the variables are set for that suite only)
+#   skip <suite> <reason>           leave it out, and say why (a suite that needs a live Herdr, claude, codex or agy)
+# All of these were run on 7 Dec 2026 with every Herdr and agent folder taken away from PATH (ci-suites.ps1 -Isolate):
+# they pass without hc, herdr-app or an agent, so none is skipped today. A suite that later needs one gets a skip line.
+# relay-runresume has a quick switch (it leaves out its 3-minute matrix); the full run is for your own PC.
+run relay-assistant
+run relay-blocked
+run relay-carryon
+run relay-config
+run relay-explain-pools
+run relay-fallback
+run relay-guide
+run relay-herdr
+run relay-lanes
+run relay-lanesrun
+run relay-machines
+run relay-modelcheck
+run relay-multiteam
+run relay-notify
+run relay-opencode
+run relay-org
+run relay-packs
+run relay-plans
+run relay-quality
+run relay-remote
+run relay-report
+run relay-resume
+run relay-rollup
+run relay-runresume RUNRESUME_QUICK=1
+run relay-select
+run relay-stagetemp
+run relay-stop
+run relay-teamcheck
+run relay-teams
+run relay-templates
+run relay-transient

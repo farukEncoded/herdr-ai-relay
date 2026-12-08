@@ -33,9 +33,13 @@ and it measures every model so you can see which ones are worth it.
   command to copy, links to opencode.ai and the OpenRouter keys page), 7 Live usage and model report (Turn on). Done (primary) and Remove… (danger, asks twice) at the bottom.
 - **Start AI relay** dialog (600 × 820): Project (folder, set up/new pill, Change…), Goal input, Team (only with
   more than one team), Run type segments (Full, Build, Review, Queue) with a one-line description, Who does what
-  (per role, three agent segments), Fix rounds 0–5 and "Ask me before each fix round", Effort (Recommended /
-  Agent default / Custom per role; executor only High/XHigh/Max), Model (Agent default / Custom), a summary line,
-  an estimate line from your past stages (minutes, plan use, OpenRouter cost, per fix round), Cancel / Start relay.
+  (per role, three agent segments), Fix rounds 0–5 and "Ask me before each fix round", Quality (Default (High) /
+  Standard / High / Max, a tip each; Max adds an ansi3 line about extra credits and the second opinion), a toggle row
+  "Advanced: effort and model per role" (chevron) holding Effort (Recommended / Agent default / Custom per role;
+  executor only High/XHigh/Max) and Model (Agent default / Custom), a summary line (adds "Quality: <level>." when one
+  is picked), an estimate line from your past stages (minutes, plan use, OpenRouter cost, per fix round),
+  Cancel / Start relay. Quality and the Advanced state are remembered per project; Advanced starts open when effort
+  or model is not the default.
 - **AI commands** popup (520 wide, top): filter input, rows with icon, "AI: …" title and key.
 - **Terminals** popup (`ai-relay-kit-terminals`, 760 wide, top): filter input and a count; every live terminal,
   grouped by machine and space in Herdr's order. Row: status dot, the ID in the mono font, tab · agent, the relay
@@ -43,6 +47,11 @@ and it measures every model so you can see which ones are worth it.
   PgUp/PgDn, Enter goes to it (a terminal with no tab in this window opens as a peek). The panel's stage rows and
   relay header show the ID as a chip (click copies it); a remote project's IDs carry its machine (`box/t1k6`).
 - **Handoff viewer** pane: tabs Handoff · State · T-xxx · Decisions, the file as markdown.
+- **Setup wizard** (`ai-relay-kit-guide`, dialog 640 × 640, opened by the panel's card): header "Set up AI Relay",
+  "n of 7 done" and the project; left, the seven `relay guide` steps with a state icon (ok check in ansi2, to do in
+  ansi3, info, skipped); right, the selected step's title, state pill, detail and one action: open a page or document,
+  copy a command, run a read-only check (its output below), a setting (choice buttons or a text field, **Preview
+  change**, then the diff with **Apply** / **Cancel**), or **Make sample and open Start**. Re-check and Close below.
 - **Drawer** (optional floating block): relay icon, stage number and pulsing dot; slides out the stage line
   with Pause/Stop.
 
@@ -57,8 +66,13 @@ and it measures every model so you can see which ones are worth it.
 - Setup: on start the panel runs `setup.ps1 -Action detect`; if the kit isn't installed it shows setup.
   Each button runs one action, then detects again. Nothing happens without a click.
 - Start relay opens tab "AI Relay" running `powershell -File ~/.agents/protocol/ai-relay.ps1 -Folder … -Goal …
-  -Stages … -Loop … -MaxRounds … -Effort … -Model … -Team …` in the project's space (or a new space).
+  -Stages … -Loop … -MaxRounds … -Effort … -Model … -Team … [-Quality …]` in the project's space (or a new space).
 - Pause/Stop write `.ai/relay/PAUSE` / `STOP` through `cmd`.
+- Setup card (only once the relay files are installed): on start, and on Re-check, never on a timer, the panel runs
+  `ai-relay.ps1 -Guide -Json -Folder …`. A "to do" step among agents, plans or sample shows "Set up AI Relay (n of 7
+  done)" with Open and Dismiss (shared, for good); a failed or unreadable answer shows "couldn't check" with Re-check.
+  Settings go through `-ConfigCmd set … -Json` (dry run; `-Yes` only on Apply). The sample button dot-sources
+  `relay-guide.ps1` to make the project, then opens the Start dialog with `props.preset` filled in.
 - The "Needs you" box and the card's arrow open the relay's own tab (`relayTerminal` in status.json, else the
   space's "AI Relay" tab). A stage that had leftovers stopped after it (`cleaned`) shows ⌫ in ansi3 and lists
   them in its tooltip. When status.json has `error`, the relay card shows a red "Stopped by an error: …" box
@@ -68,15 +82,17 @@ and it measures every model so you can see which ones are worth it.
   "Run until" (A time + a time input | Until done) and, for Queue, "Cycles" (1/2/3/5/10/No limit), passed as
   `-Until` / `-MaxCycles`.
 - Relay card while live: an ansi4 "Make overnight" button (or "Limits" on an overnight relay) opens the
-  `ai-relay-kit-overnight` dialog (520 × 400: Run until, Cycles, a summary line, Cancel / Make overnight | Update
-  limits), which runs `ai-relay.ps1 -MakeOvernight -Folder … -Until … -MaxCycles …`. An overnight relay shows an
+  `ai-relay-kit-overnight` dialog (520 × 500, scrolling body: Run until, Cycles, Quality as "Default (now: <level>)" /
+  Standard / High / Max, a summary line, Cancel / Make overnight | Update limits), which runs `ai-relay.ps1
+  -MakeOvernight -Folder … -Until … -MaxCycles …` and, only when a level was picked, then `-SwitchQuality <level>
+  -SwitchScope run -Folder …`. A call that fails stays on screen with its reason. An overnight relay shows an
   ansi4 pill "Overnight · until 07:00 · 1/3 cycles" with branch and limits in its tooltip.
 
 ## Built from
 
 - Mods: `ai-relay-kit` (main.js, setup.js, lib.js, icons/, payload/), `ai-relay-kit-launcher`,
   `ai-relay-kit-commands`, `ai-relay-kit-handoff`, `ai-relay-kit-drawer`, `ai-relay-kit-overnight`,
-  `ai-relay-kit-terminals`; each has a copy of lib.js.
+  `ai-relay-kit-terminals`, `ai-relay-kit-guide`; each has a copy of lib.js.
 - `herdr`: spaces, panes, terminals, agents, focused, keys, layout, theme, settings, window, shared/setShared,
   readTextFile, watchFolder, exec, run (`tab.new`, `space.new`, `pane.split`, `pane.focus`, `terminal.peek`,
   `mod.open`, `layout.show`, `layout.resize`), openOverlay via `mod.open`, closeOverlay, pickFolder, nextCommand,

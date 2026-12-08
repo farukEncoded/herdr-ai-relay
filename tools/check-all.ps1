@@ -1,9 +1,11 @@
 # check-all.ps1 - every check before a commit or release, from the repo root:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-all.ps1
 # node --check on every .js, a PowerShell parse + ASCII check on every .ps1, JSON validity, lib.js copies in sync,
-# herdr-app check on every mod (if Herdr is installed), then both tests. Exits 1 if anything failed.
+# privacy + action pins, herdr-app check on every mod (if Herdr is installed), then the tests. Exits 1 if anything failed.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
+# The sub-checks run in the same PowerShell as this script (5.1 or 7), so CI really tests both.
+$hostExe = (Get-Process -Id $PID).Path
 $fail = 0
 function Ok([string]$t) { Write-Host "  OK   $t" -ForegroundColor Green }
 function Bad([string]$t) { Write-Host "  FAIL $t" -ForegroundColor Red; $script:fail++ }
@@ -85,6 +87,14 @@ $hits = Get-ChildItem $root -Recurse -File | Where-Object { $_.Extension -ne '.p
   Select-String -Pattern $secretRe -List
 if ($hits) { Bad ("token-like strings: " + (($hits | ForEach-Object { "$(Rel $_.Path):$($_.LineNumber)" }) -join ', ')) } else { Ok 'no token-like strings' }
 
+Write-Host '== Privacy (tools/check-privacy.ps1)'
+& $hostExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check-privacy.ps1') -Root $root
+if ($LASTEXITCODE -ne 0) { Bad 'privacy check found something (see above)' } else { Ok 'privacy check' }
+
+Write-Host '== Action pins (tools/check-pins.ps1)'
+& $hostExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check-pins.ps1') -Root $root
+if ($LASTEXITCODE -ne 0) { Bad 'an action is not pinned by commit sha (see above)' } else { Ok 'action pins' }
+
 Write-Host '== lib.js copies (edit mods/ai-relay-kit/lib.js, then run tools/sync-lib.ps1)'
 $master = (Get-FileHash (Join-Path $root 'mods\ai-relay-kit\lib.js')).Hash
 Get-ChildItem (Join-Path $root 'mods') -Directory | ForEach-Object {
@@ -101,13 +111,18 @@ if (Get-Command herdr-app -ErrorAction SilentlyContinue) {
     foreach ($g in @('gpui-kit.d.ts', 'herdr.d.ts', 'jsconfig.json')) { Remove-Item (Join-Path $_.FullName $g) -Force -ErrorAction SilentlyContinue }
   }
   Write-Host '== tests/check-setup-render.ps1'
-  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\check-setup-render.ps1')
+  & $hostExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\check-setup-render.ps1')
   if ($LASTEXITCODE -ne 0) { $fail++ }
 } else { Write-Host '  SKIP herdr-app not found (render checks need the Herdr app)' -ForegroundColor Yellow }
 
 Write-Host '== tests/test-setup.ps1 (throwaway home)'
-$out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\test-setup.ps1')
+$out = & $hostExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\test-setup.ps1')
 $out | Where-Object { $_ -match 'PASS|FAIL|checks passed|failed' } | ForEach-Object { Write-Host "  $_" }
+if ($LASTEXITCODE -ne 0) { $fail++ }
+
+Write-Host '== tests/check-tools.tests.ps1 (privacy, DCO, pins, ci-suites list; fixtures)'
+$out = & $hostExe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'tests\check-tools.tests.ps1')
+$out | Where-Object { $_ -match 'FAIL|passed' } | ForEach-Object { Write-Host "  $_" }
 if ($LASTEXITCODE -ne 0) { $fail++ }
 
 Write-Host ''

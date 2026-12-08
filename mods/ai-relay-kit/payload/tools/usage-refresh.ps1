@@ -45,8 +45,19 @@ $script:quotaFile = Join-Path $script:usageDir 'quota.json'
 $script:judgeRole = 'reviewer'
 $tm = [string](Default-Of 'team' 'coding')
 $teams = Default-Of 'teams' $null
+$roles = @()
 if ($teams -and $teams.PSObject.Properties[$tm]) {
-  $roles = @($teams.$tm)
+  # A role list, or { roles?, quality? } (T-017); without roles the team is the pack's.
+  $v = $teams.$tm
+  if ($v -is [array] -or $v.PSObject.Properties['role']) { $roles = @($v) } elseif ($v.PSObject.Properties['roles']) { $roles = @($v.roles) }
+}
+if (-not $roles.Count) {
+  # T-005: the default team may be a pack (yours, else the built-in one).
+  foreach ($tf in @((Join-Path $HOME ".agents\teams\$tm\team.json"), (Join-Path $root "teams\$tm\team.json"))) {
+    if (Test-Path $tf) { try { $roles = @((Get-Content $tf -Raw -Encoding UTF8 | ConvertFrom-Json).roles) } catch {}; break }
+  }
+}
+if ($roles.Count) {
   $j = @($roles | Where-Object { ($_.PSObject.Properties['judge'] -and $_.judge) -or ($_.PSObject.Properties['kind'] -and ([string]$_.kind).Trim() -ieq 'judge') } | Select-Object -First 1)
   if ($j.Count) { $script:judgeRole = ([string]$j[0].role).ToLower() }
   elseif ($roles.Count) { $script:judgeRole = ([string]$roles[-1].role).ToLower() }

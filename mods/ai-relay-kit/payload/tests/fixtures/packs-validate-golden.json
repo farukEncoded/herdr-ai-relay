@@ -1,0 +1,38 @@
+{
+    "_comment":  "Test-TeamPack of the built-in packs, captured before T-057 changed any code (criterion A1).",
+    "coding":  {
+                   "errors":  [
+
+                              ],
+                   "warnings":  [
+
+                                ]
+               },
+    "video":  {
+                  "errors":  [
+
+                             ],
+                  "warnings":  [
+
+                               ]
+              },
+    "marketing":  {
+                      "errors":  [
+
+                                 ],
+                      "warnings":  [
+
+                                   ]
+                  },
+    "_template":  {
+                      "errors":  [
+                                     "_template/team.json: name: \u0027_template\u0027: use lowercase letters, digits and -, starting with a letter",
+                                     "_template/team.json: text: 9 TODOs left",
+                                     "_template/CHARTER.md: text: 8 TODOs left",
+                                     "_template/GUIDE.md: text: 10 TODOs left"
+                                 ],
+                      "warnings":  [
+
+                                   ]
+                  }
+}
