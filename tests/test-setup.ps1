@@ -135,6 +135,11 @@ Check 'PATH restored' ((Get-Content $env:AI_RELAY_KIT_FAKE_PATH -Raw).Trim() -eq
   $progHash = (Get-FileHash (Join-Path $herdr 'programs.json')).Hash
   foreach ($n in 'AI relay usage refresh', 'AI relay model report') { Set-Content -Path (Join-Path $fake "fake-tasks\$n") -Value 'mine' -Encoding ASCII }
   $r = Run @('-Action', 'install'); Check 'install ok (2nd)' $r.ok
+  # The three agents must count as found on any computer (CI runners have none): empty stand-ins where setup looks.
+  foreach ($s in '.local\bin\claude.cmd', '.local\bin\codex.cmd', '.gemini\bin\agy.cmd') {
+    $sp = Join-Path $fake $s; New-Item -ItemType Directory -Path (Split-Path $sp) -Force | Out-Null
+    Set-Content -Path $sp -Value '@exit /b 0' -Encoding ASCII
+  }
   $r = Run @('-Action', 'programs'); Check 'programs: kept all yours' ((@($r.keptYours).Count -ge 4) -and (@($r.added).Count -eq 0))
   $r = Run @('-Action', 'tasks'); Check 'tasks: kept yours' ([bool]$r.keptYours)
   $r = Run @('-Action', 'remove'); Check 'remove ok (2nd)' $r.ok
