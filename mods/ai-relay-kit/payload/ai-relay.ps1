@@ -1354,7 +1354,9 @@ if ($env:AI_RELAY_HERDR_APP) {
     if ($standIn.StartsWith((Join-Path $PSScriptRoot 'tests') + '\', [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $standIn -PathType Leaf)) { $script:herdrApp = $standIn }
   } catch {}
 }
-if (-not $script:herdrApp) { throw 'herdr-app.exe not found. Is the Herdr app installed?' }
+# -Explain and -CarryOn only read and print (relay resume starts its run as a new ai-relay.ps1, which checks for itself):
+# they work without the Herdr app (the kit's CI machines have none).
+if (-not $script:herdrApp -and -not $Explain -and -not $CarryOn) { throw 'herdr-app.exe not found. Is the Herdr app installed?' }
 $claude = Find-Exe 'claude' @("$HOME\.local\bin")
 $agy    = Find-Exe 'agy'    @("$HOME\.gemini\bin")
 $script:gitExe = (Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1).Source
